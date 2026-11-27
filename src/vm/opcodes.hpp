@@ -46,7 +46,7 @@ enum class OpCode : uint8_t {
 
     // Scene, Layers & Primitives
     SET_CAMERA,      // [] -> pops (zoom, pan_x, pan_y)
-    BEGIN_LAYER,     // [u16 str_idx, u8 blend_mode] -> pops (opacity)
+    BEGIN_LAYER,     // [u16 str_idx, u8 blend_mode, u8 shade_mode] -> pops (opacity, blur, dissolve, sway, flutter)
     END_LAYER,       // []
     CLEAR_LAYER,     // [] -> pops (rgba_u32)
 
@@ -57,6 +57,7 @@ enum class OpCode : uint8_t {
     DRAW_TEXT,         // [u16 str_idx, u8 flags] -> pops (x, y, size, color, align)
     DRAW_TEXT_FMT,     // [u16 tmpl_idx, u8 flags] -> pops (x, y, expr_0..expr_{k-1}, size, color, align)
     DRAW_BLIT,         // [u8 flags] -> pops (asset_id, x, y, w, h, u0, v0, u1, v1, tint)
+    DRAW_MIST,         // [u8 flags] -> pops (x, y, w, h, scale, offset_x, top_w, bot_w, color)
 
     // Vector Paths (polygons & quadratic/cubic Beziers)
     BEGIN_PATH,        // []

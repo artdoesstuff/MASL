@@ -470,7 +470,7 @@ void cursor_pos_callback(GLFWwindow* win, double mx, double my) {
 int main(int argc, char** argv) {
     fs::path script_path = (argc > 1) ? argv[1] : "examples/showcase.masl";
 
-    masl_engine_t* engine = masl_create(4 * 1024 * 1024);
+    masl_engine_t* engine = masl_create(8 * 1024 * 1024);
     WatchSet watch{};
     if (!reload_script(engine, nullptr, nullptr, &watch, 0.0, script_path)) {
         masl_destroy(engine);

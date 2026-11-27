@@ -208,7 +208,7 @@ void main() {
     } else if (vType == 3u) {
         bmin = t3.xy - vec2(t3.z + pad);
         bmax = t3.xy + vec2(t3.z + pad);
-    } else if (vType == 5u || vType == 6u) {
+    } else if (vType == 5u || vType == 6u || vType == 8u) {
         bmin = t3.xy;
         bmax = t3.xy + t3.zw;
     } else if (vType == 7u) {
@@ -317,7 +317,45 @@ int wind_line(vec2 a, vec2 b, vec2 p) {
     return 0;
 }
 
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm2d(vec2 p) {
+    float v = 0.0;
+    float amp = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        v += amp * vnoise2(p);
+        p = p * 2.03 + vec2(17.1, 31.7);
+        amp *= 0.5;
+    }
+    return v;
+}
+
 void main() {
+    if (vType == 8u) {
+        float ty  = clamp((vLocalPos.y - vGeom.y) / max(vGeom.w, 1e-4), 0.0, 1.0);
+        float wgt = mix(vParams.z, vParams.w, ty);
+        vec2  np  = vec2(vLocalPos.x + vParams.y, vLocalPos.y) / max(vParams.x, 1.0);
+        float n   = smoothstep(0.15, 0.85, fbm2d(np));
+        oColor = vec4(vFillCol.rgb, vFillCol.a * n * wgt);
+        if (oColor.a <= 0.001) discard;
+        return;
+    }
+
     if (vType == 5u) {
         float sampleVal = texture(uFontAtlas, vUV).r;
         float alpha = sampleVal;
@@ -384,8 +422,31 @@ void main() {
 
     float aa = (vFeather > 1.05) ? vFeather : (1.0 / vPixelScale);
 
+    if ((vFlags & 16u) != 0u && vType == 3u) {
+        float dist = length(vLocalPos - vGeom.xy);
+        float edgeFade = 1.0 - smoothstep(vGeom.z * 0.72, vGeom.z, dist);
+        float intensity = exp(-dist / max(vParams.z, 1e-4)) * edgeFade;
+        vec4 outE = vec4(vFillCol.rgb, vFillCol.a * intensity);
+        if (outE.a <= 0.001) discard;
+        oColor = outE;
+        return;
+    }
+
+    if ((vFlags & 32u) != 0u && vType == 3u) {
+        float dist = length(vLocalPos - vGeom.xy);
+        float disc = 1.0 - smoothstep(-0.5 / vPixelScale, 0.5 / vPixelScale, dist - vGeom.z);
+        float rn   = clamp(dist / max(vGeom.z, 1e-4), 0.0, 1.0);
+        float texN = (vParams.w > 0.0) ? (fbm2d(vLocalPos / vParams.w) * 2.0 - 1.0) : 0.0;
+        float surf = clamp(1.04 - vParams.z * rn * rn + 0.025 * texN, 0.0, 1.0);
+        vec4 outM  = vec4(vFillCol.rgb * surf, vFillCol.a * disc);
+        if (outM.a <= 0.001) discard;
+        oColor = outM;
+        return;
+    }
+
     if ((vFlags & 8u) != 0u && (vType == 1u || vType == 2u)) {
-        float gt = clamp((vLocalPos.y - vGeom.y) / max(vGeom.w, 1e-4), 0.0, 1.0);
+        float gt = pow(clamp((vLocalPos.y - vGeom.y) / max(vGeom.w, 1e-4), 0.0, 1.0),
+                       max(vParams.x, 0.01));
         vec4 gCol = mix(vFillCol, vStrokeCol, gt);
         float fillAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
         vec4 outG = vec4(gCol.rgb, gCol.a * fillAlpha);
@@ -415,25 +476,180 @@ void main() {
 }
 )GLSL";
 
+const char* kBlurFS = R"GLSL(
+#version 330 core
+uniform sampler2D uTex;
+uniform vec2      uDir;
+uniform float     uSigma;
+in vec2 vUV;
+out vec4 oColor;
+
+void main() {
+    float sig = max(uSigma, 0.1);
+    int rad = clamp(int(ceil(sig * 3.0)), 1, 24);
+    vec4 sum = vec4(0.0);
+    float wsum = 0.0;
+    for (int i = -rad; i <= rad; ++i) {
+        float x = float(i) / sig;
+        float w = exp(-0.5 * x * x);
+        sum += texture(uTex, clamp(vUV + uDir * float(i), 0.0, 1.0)) * w;
+        wsum += w;
+    }
+    oColor = sum / max(wsum, 1e-5);
+}
+)GLSL";
+
+const char* kShadeFS = R"GLSL(
+#version 330 core
+uniform sampler2D uTex;
+uniform vec2      uResolution;
+uniform int       uMode;
+in vec2 vUV;
+out vec4 oColor;
+
+float hash21s(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise2s(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash21s(i), hash21s(i + vec2(1.0, 0.0)), f.x),
+               mix(hash21s(i + vec2(0.0, 1.0)), hash21s(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+
+void main() {
+    vec4 center = texture(uTex, vUV);
+    if (center.a <= 0.002) {
+        oColor = vec4(0.0);
+        return;
+    }
+
+    float U = max(uResolution.y / 480.0, 0.5);
+    vec2 px = 1.0 / uResolution;
+
+    if (uMode == 1) {
+        // Tree rim-light + inward edge distance transform approximation
+        float minDist = 20.0 * U;
+        for (int r = 1; r <= 4; ++r) {
+            float rad = float(r) * float(r) * 1.25 * U;
+            for (int k = 0; k < 12; ++k) {
+                float ang = float(k) * 0.523598776;
+                vec2 off = vec2(cos(ang), sin(ang)) * rad * px;
+                float sa = texture(uTex, clamp(vUV + off, 0.0, 1.0)).a;
+                if (sa < 0.5) {
+                    minDist = min(minDist, rad * (1.0 - sa * 0.5));
+                }
+            }
+        }
+        // Smooth gradient across 3*U (remember vUV.y=1 is top, so gy screen-down = -d/dvUV.y)
+        float gStep = 3.0 * U;
+        float gx = texture(uTex, clamp(vUV + vec2(gStep * px.x, 0.0), 0.0, 1.0)).a -
+                   texture(uTex, clamp(vUV - vec2(gStep * px.x, 0.0), 0.0, 1.0)).a;
+        float gy = texture(uTex, clamp(vUV - vec2(0.0, gStep * px.y), 0.0, 1.0)).a -
+                   texture(uTex, clamp(vUV + vec2(0.0, gStep * px.y), 0.0, 1.0)).a;
+        float lit = clamp(-(gx * 0.85 + gy * -0.55) * 1.15, 0.0, 1.0);
+        float tex = (vnoise2s(vUV * uResolution / (1.8 * U)) - 0.5) * 2.0;
+        float shade = (0.42 + 0.34 * exp(-minDist / (9.0 * U)) +
+                       0.60 * lit * exp(-minDist / (16.0 * U))) * (1.0 + 0.10 * tex);
+        shade = clamp(shade, 0.0, 1.0);
+        oColor = vec4(vec3(shade) * center.a, center.a);
+    } else if (uMode == 2) {
+        // Hill crest depth shading
+        float minDist = 64.0 * U;
+        for (int r = 1; r <= 6; ++r) {
+            float rad = float(r) * float(r) * 1.75 * U;
+            for (int k = 0; k < 8; ++k) {
+                float ang = float(k) * 0.785398163;
+                vec2 off = vec2(cos(ang), sin(ang)) * rad * px;
+                float sa = texture(uTex, clamp(vUV + off, 0.0, 1.0)).a;
+                if (sa < 0.5) {
+                    minDist = min(minDist, rad);
+                }
+            }
+        }
+        float shade = clamp(0.05 + 0.55 * exp(-minDist / (16.0 * U)) +
+                            0.12 * exp(-minDist / (60.0 * U)), 0.0, 1.0);
+        oColor = vec4(vec3(shade) * center.a, center.a);
+    } else {
+        oColor = center;
+    }
+}
+)GLSL";
+
 const char* kBlendFS = R"GLSL(
 #version 330 core
 uniform sampler2D uDst;
 uniform sampler2D uSrc;
 uniform int       uBlendMode;
 uniform float     uOpacity;
+uniform float     uDissolve;
+uniform float     uSwayPx;
+uniform float     uFlutterTime;
+uniform vec2      uResolution;
 in vec2 vUV;
 out vec4 oColor;
 
+float hash21b(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise2b(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash21b(i), hash21b(i + vec2(1.0, 0.0)), f.x),
+               mix(hash21b(i + vec2(0.0, 1.0)), hash21b(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+
 void main() {
     vec4 dst = texture(uDst, vUV);
-    vec4 src = texture(uSrc, vUV);
-    float a  = src.a * uOpacity;
 
-    vec3 blended = src.rgb;
-    if (uBlendMode == 1)      blended = dst.rgb * src.rgb;
-    else if (uBlendMode == 2) blended = 1.0 - (1.0 - dst.rgb) * (1.0 - src.rgb);
-    else if (uBlendMode == 3) blended = mix(2.0 * dst.rgb * src.rgb,
-                                            1.0 - 2.0 * (1.0 - dst.rgb) * (1.0 - src.rgb),
+    float U = max(uResolution.y / 480.0, 0.5);
+    vec2 srcUV = vUV;
+    if (abs(uSwayPx) > 1e-4 || uFlutterTime > 1e-4) {
+        float py_frac = 1.0 - vUV.y; // 0 at top, 1 at bottom
+        float ys = py_frac * uResolution.y;
+        float tf = pow(clamp(vUV.y, 0.0, 1.0), 1.6);
+        if (py_frac > 0.88) tf *= 0.1;
+        float flut = (uFlutterTime > 1e-4)
+                         ? U * (2.18 * sin(ys * 0.09 / U + uFlutterTime * 4.2) +
+                                0.80 * sin(ys * 0.23 / U - uFlutterTime * 6.1))
+                         : 0.0;
+        float dx = (uSwayPx + flut) * tf;
+        srcUV.x = vUV.x - dx / max(uResolution.x, 1.0);
+    }
+
+    vec4 src = (srcUV.x >= 0.0 && srcUV.x <= 1.0 && srcUV.y >= 0.0 && srcUV.y <= 1.0)
+                   ? texture(uSrc, srcUV)
+                   : vec4(0.0);
+
+    if (uDissolve < 0.999) {
+        vec2 p = vUV * uResolution / U;
+        float n1 = vnoise2b(p / 16.0);
+        float n2 = vnoise2b(p / 4.5 + vec2(37.2, 91.4));
+        float r  = clamp((n1 * 0.74 + n2 * 0.26 - 0.15) / 0.70, 0.0, 1.0);
+        if (r > uDissolve) src = vec4(0.0);
+    }
+
+    float a = src.a * uOpacity;
+    vec3 straightSrc = (src.a > 1e-4) ? clamp(src.rgb / src.a, 0.0, 1.0) : vec3(0.0);
+
+    if (uBlendMode == 6) {
+        oColor = vec4(clamp(dst.rgb + straightSrc * a, 0.0, 1.0), max(dst.a, a));
+        return;
+    }
+
+    vec3 blended = straightSrc;
+    if (uBlendMode == 1)      blended = dst.rgb * straightSrc;
+    else if (uBlendMode == 2) blended = 1.0 - (1.0 - dst.rgb) * (1.0 - straightSrc);
+    else if (uBlendMode == 3) blended = mix(2.0 * dst.rgb * straightSrc,
+                                            1.0 - 2.0 * (1.0 - dst.rgb) * (1.0 - straightSrc),
                                             step(0.5, dst.rgb));
     else if (uBlendMode == 4) { oColor = vec4(dst.rgb, dst.a * a); return; }
     else if (uBlendMode == 5) { oColor = vec4(dst.rgb, dst.a * (1.0 - a)); return; }
@@ -463,7 +679,15 @@ float hash13(vec3 p3) {
 void main() {
     vec4 col = texture(uTex, vUV);
     if (uOp == 1) {
-        float n = hash13(vec3(gl_FragCoord.xy, uParams.y)) - 0.5;
+        float U = max(uResolution.y / 480.0, 1.0);
+        vec2 gp = gl_FragCoord.xy / U;
+        vec2 gi = floor(gp);
+        vec2 gf = fract(gp);
+        float n00 = hash13(vec3(gi, uParams.y));
+        float n10 = hash13(vec3(gi + vec2(1.0, 0.0), uParams.y));
+        float n01 = hash13(vec3(gi + vec2(0.0, 1.0), uParams.y));
+        float n11 = hash13(vec3(gi + vec2(1.0, 1.0), uParams.y));
+        float n = mix(mix(n00, n10, gf.x), mix(n01, n11, gf.x), gf.y) - 0.5;
         col.rgb += n * uParams.x;
     } else if (uOp == 2) {
         float levels = max(2.0, uParams.x);
@@ -492,21 +716,26 @@ void main() {
         }
     } else if (uOp == 7) {
         float thresh = clamp(uParams.x > 0.0 ? uParams.x : 0.62, 0.05, 0.98);
-        float inten  = (uParams.y > 0.0) ? uParams.y : 0.70;
-        float radSc  = (uParams.z > 0.0) ? uParams.z : 1.0;
+        float inten  = (uParams.y > 0.0) ? uParams.y : 1.0;
+        float U      = max(uResolution.y / 480.0, 1.0);
+        float radSc  = ((uParams.z > 0.0) ? uParams.z : 1.0) * U;
         vec2 px = radSc / uResolution;
         vec3 innerSum = vec3(0.0);
         vec3 outerSum = vec3(0.0);
-        for (int k = 0; k < 12; ++k) {
-            float ang = float(k) * 0.523598776;
+        for (int k = 0; k < 16; ++k) {
+            float ang = float(k) * 0.392699082;
             vec2 dir = vec2(cos(ang), sin(ang));
-            vec3 s1 = texture(uTex, clamp(vUV + dir * 5.0 * px, 0.0, 1.0)).rgb;
-            vec3 s2 = texture(uTex, clamp(vUV + dir * 16.0 * px, 0.0, 1.0)).rgb;
-            innerSum += max(s1 - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
-            outerSum += max(s2 - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
+            vec3 s1a = texture(uTex, clamp(vUV + dir * 3.0 * px, 0.0, 1.0)).rgb;
+            vec3 s1b = texture(uTex, clamp(vUV + dir * 6.5 * px, 0.0, 1.0)).rgb;
+            vec3 s2a = texture(uTex, clamp(vUV + dir * 12.0 * px, 0.0, 1.0)).rgb;
+            vec3 s2b = texture(uTex, clamp(vUV + dir * 20.0 * px, 0.0, 1.0)).rgb;
+            innerSum += max(s1a - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
+            innerSum += max(s1b - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
+            outerSum += max(s2a - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
+            outerSum += max(s2b - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
         }
         vec3 bSelf = max(col.rgb - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
-        vec3 bloom = (innerSum / 12.0) * 0.55 + (outerSum / 12.0) * 0.45 + bSelf * 0.12;
+        vec3 bloom = (innerSum / 32.0) * 0.55 + (outerSum / 32.0) * 0.45 + bSelf * 0.08;
         col.rgb += bloom * inten;
     } else if (uOp == 8) {
         float strength = (uParams.x > 0.0) ? uParams.x : 0.55;
@@ -515,7 +744,7 @@ void main() {
         float rr = clamp(length(q) / 1.35, 0.0, 1.0);
         float v  = 1.0 - strength * pow(rr, exponent);
         float lum = dot(col.rgb, vec3(0.299, 0.587, 0.114));
-        col.rgb *= clamp(v + 0.22 * max(lum - 0.85, 0.0), 0.0, 1.0);
+        col.rgb = clamp(col.rgb, 0.0, 1.0) * (pow(max(v, 0.0), 0.8) + 0.25 * max(lum - 0.9, 0.0));
     } else if (uOp == 9) {
         float amt = clamp(uParams.x, 0.0, 1.0);
         vec3 c = clamp(col.rgb, 0.0, 1.0);
@@ -624,6 +853,8 @@ OpenGLRenderer::OpenGLRenderer(uint32_t width, uint32_t height)
     blend_prog_ = compile_program(kFullScreenVS, kBlendFS);
     post_prog_  = compile_program(kFullScreenVS, kPostFS);
     trans_prog_ = compile_program(kFullScreenVS, kTransitionFS);
+    blur_prog_  = compile_program(kFullScreenVS, kBlurFS);
+    shade_prog_ = compile_program(kFullScreenVS, kShadeFS);
 
     create_fallback_font_atlas();
     rebuild_targets();
@@ -638,6 +869,8 @@ OpenGLRenderer::~OpenGLRenderer() {
     glDeleteProgram(blend_prog_);
     glDeleteProgram(post_prog_);
     glDeleteProgram(trans_prog_);
+    glDeleteProgram(blur_prog_);
+    glDeleteProgram(shade_prog_);
     glDeleteTextures(1, &fallback_tex_);
     glDeleteTextures(1, &font_tex_);
     glDeleteTextures(1, &seg_tbo_tex_);
@@ -739,6 +972,7 @@ void OpenGLRenderer::rebuild_targets() {
     make_fbo(width_, height_, scene_fbo_,  scene_tex_);
     make_fbo(width_, height_, shot_b_fbo_, shot_b_tex_);
     make_fbo(width_, height_, ping_fbo_,   ping_tex_);
+    make_fbo(width_, height_, temp_fbo_,   temp_tex_);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
@@ -747,7 +981,8 @@ void OpenGLRenderer::destroy_targets() {
     if (scene_fbo_)  { glDeleteFramebuffers(1, &scene_fbo_);  glDeleteTextures(1, &scene_tex_);  }
     if (shot_b_fbo_) { glDeleteFramebuffers(1, &shot_b_fbo_); glDeleteTextures(1, &shot_b_tex_); }
     if (ping_fbo_)   { glDeleteFramebuffers(1, &ping_fbo_);   glDeleteTextures(1, &ping_tex_);   }
-    layer_fbo_ = scene_fbo_ = shot_b_fbo_ = ping_fbo_ = 0;
+    if (temp_fbo_)   { glDeleteFramebuffers(1, &temp_fbo_);   glDeleteTextures(1, &temp_tex_);   }
+    layer_fbo_ = scene_fbo_ = shot_b_fbo_ = ping_fbo_ = temp_fbo_ = 0;
 }
 
 void OpenGLRenderer::resize(uint32_t width, uint32_t height) {
@@ -835,6 +1070,33 @@ void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
         const LayerSlice& L = pkt.layers[shot.layer_offset + i];
         draw_layer_cmds(pkt, L, shot.camera.xform);
 
+        if (L.blur_radius > 0.05f) {
+            glBindFramebuffer(GL_FRAMEBUFFER, temp_fbo_);
+            glUseProgram(blur_prog_);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, layer_tex_);
+            glUniform1i(glGetUniformLocation(blur_prog_, "uTex"), 0);
+            glUniform2f(glGetUniformLocation(blur_prog_, "uDir"), 1.0f / float(width_), 0.0f);
+            glUniform1f(glGetUniformLocation(blur_prog_, "uSigma"), L.blur_radius);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+            glBindFramebuffer(GL_FRAMEBUFFER, layer_fbo_);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, temp_tex_);
+            glUniform2f(glGetUniformLocation(blur_prog_, "uDir"), 0.0f, 1.0f / float(height_));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+
+        if (L.shade_mode != LayerShadeMode::None) {
+            glBindFramebuffer(GL_FRAMEBUFFER, temp_fbo_);
+            glUseProgram(shade_prog_);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, layer_tex_);
+            glUniform1i(glGetUniformLocation(shade_prog_, "uTex"), 0);
+            glUniform2f(glGetUniformLocation(shade_prog_, "uResolution"), float(width_), float(height_));
+            glUniform1i(glGetUniformLocation(shade_prog_, "uMode"), static_cast<int>(L.shade_mode));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            std::swap(layer_fbo_, temp_fbo_);
+            std::swap(layer_tex_, temp_tex_);
+        }
+
         glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
         glUseProgram(blend_prog_);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, dst_tex);
@@ -843,6 +1105,10 @@ void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
         glUniform1i(glGetUniformLocation(blend_prog_, "uSrc"), 1);
         glUniform1i(glGetUniformLocation(blend_prog_, "uBlendMode"), static_cast<int>(L.blend));
         glUniform1f(glGetUniformLocation(blend_prog_, "uOpacity"), L.opacity);
+        glUniform1f(glGetUniformLocation(blend_prog_, "uDissolve"), L.dissolve);
+        glUniform1f(glGetUniformLocation(blend_prog_, "uSwayPx"), L.sway_px);
+        glUniform1f(glGetUniformLocation(blend_prog_, "uFlutterTime"), L.flutter_time);
+        glUniform2f(glGetUniformLocation(blend_prog_, "uResolution"), float(width_), float(height_));
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
         std::swap(dst_fbo, ping_fbo_);
@@ -943,6 +1209,10 @@ void OpenGLRenderer::render(const FramePacket& pkt) {
             glUniform1i(glGetUniformLocation(blend_prog_, "uSrc"), 1);
             glUniform1i(glGetUniformLocation(blend_prog_, "uBlendMode"), static_cast<int>(pkt.caption_layer.blend));
             glUniform1f(glGetUniformLocation(blend_prog_, "uOpacity"), pkt.caption_layer.opacity);
+        glUniform1f(glGetUniformLocation(blend_prog_, "uDissolve"), 1.0f);
+        glUniform1f(glGetUniformLocation(blend_prog_, "uSwayPx"), 0.0f);
+        glUniform1f(glGetUniformLocation(blend_prog_, "uFlutterTime"), 0.0f);
+        glUniform2f(glGetUniformLocation(blend_prog_, "uResolution"), float(width_), float(height_));
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
             std::swap(scene_fbo_, ping_fbo_);
@@ -961,6 +1231,10 @@ void OpenGLRenderer::render(const FramePacket& pkt) {
         glUniform1i(glGetUniformLocation(blend_prog_, "uSrc"), 1);
         glUniform1i(glGetUniformLocation(blend_prog_, "uBlendMode"), static_cast<int>(pkt.hud_layer.blend));
         glUniform1f(glGetUniformLocation(blend_prog_, "uOpacity"), pkt.hud_layer.opacity);
+        glUniform1f(glGetUniformLocation(blend_prog_, "uDissolve"), 1.0f);
+        glUniform1f(glGetUniformLocation(blend_prog_, "uSwayPx"), 0.0f);
+        glUniform1f(glGetUniformLocation(blend_prog_, "uFlutterTime"), 0.0f);
+        glUniform2f(glGetUniformLocation(blend_prog_, "uResolution"), float(width_), float(height_));
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
         std::swap(scene_fbo_, ping_fbo_);

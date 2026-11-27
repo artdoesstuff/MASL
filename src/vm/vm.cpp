@@ -240,9 +240,14 @@ bool eval_shot_slice(const CompiledProgram& prog,
         L.opacity     = 1.0f;
         L.cmd_offset  = cmd_count;
         L.cmd_count   = 0;
-        L.clear_color = 0;
-        L.has_clear   = false;
-        in_layer      = true;
+        L.clear_color  = 0;
+        L.has_clear    = false;
+        L.blur_radius  = 0.0f;
+        L.dissolve     = 1.0f;
+        L.sway_px      = 0.0f;
+        L.flutter_time = 0.0f;
+        L.shade_mode   = LayerShadeMode::None;
+        in_layer       = true;
         return true;
     };
 
@@ -501,6 +506,11 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::BEGIN_LAYER: {
                 uint16_t str_idx = read_u16();
                 auto     blend   = static_cast<BlendMode>(read_u8());
+                auto     shade   = static_cast<LayerShadeMode>(read_u8());
+                float    flutter = pop();
+                float    sway    = pop();
+                float    diss    = pop();
+                float    blur    = pop();
                 float    opacity = pop();
                 if (in_layer) {
                     layers[layer_count].cmd_count = cmd_count - layers[layer_count].cmd_offset;
@@ -508,15 +518,20 @@ bool eval_shot_slice(const CompiledProgram& prog,
                     in_layer = false;
                 }
                 if (layer_count >= max_layers) { out_error = "Max layers exceeded"; return false; }
-                LayerSlice& L = layers[layer_count];
-                L.name_hash   = fnv1a_hash(prog.str_pool[str_idx]);
-                L.blend       = blend;
-                L.opacity     = std::clamp(opacity, 0.0f, 1.0f);
-                L.cmd_offset  = cmd_count;
-                L.cmd_count   = 0;
-                L.clear_color = 0;
-                L.has_clear   = false;
-                in_layer      = true;
+                LayerSlice& L  = layers[layer_count];
+                L.name_hash    = fnv1a_hash(prog.str_pool[str_idx]);
+                L.blend        = blend;
+                L.opacity      = std::clamp(opacity, 0.0f, 1.0f);
+                L.cmd_offset   = cmd_count;
+                L.cmd_count    = 0;
+                L.clear_color  = 0;
+                L.has_clear    = false;
+                L.blur_radius  = std::max(0.0f, blur);
+                L.dissolve     = std::clamp(diss, 0.0f, 1.0f);
+                L.sway_px      = sway;
+                L.flutter_time = flutter;
+                L.shade_mode   = shade;
+                in_layer       = true;
                 break;
             }
             case OpCode::END_LAYER: {
@@ -537,6 +552,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::DRAW_RECT: {
                 uint8_t  flags    = read_u8();
+                float    grad_pow = pop();
                 float    feather  = std::max(0.0f, pop());
                 float    stroke_w = pop();
                 uint32_t stroke   = f32_to_u32_bits(pop());
@@ -556,6 +572,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
                 c.feather      = feather;
                 c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
+                c.params[0] = grad_pow;
                 c.params[1] = stroke_w;
                 break;
             }
@@ -588,6 +605,8 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::DRAW_CIRCLE: {
                 uint8_t  flags    = read_u8();
+                float    tex_sc   = pop();
+                float    aux_p    = pop();
                 float    feather  = std::max(0.0f, pop());
                 float    stroke_w = pop();
                 uint32_t stroke   = f32_to_u32_bits(pop());
@@ -606,7 +625,32 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
                 c.feather      = feather;
                 c.geom[0] = cx; c.geom[1] = cy; c.geom[2] = r; c.geom[3] = r;
-                c.params[0] = r; c.params[1] = stroke_w;
+                c.params[0] = r; c.params[1] = stroke_w; c.params[2] = aux_p; c.params[3] = tex_sc;
+                break;
+            }
+
+            case OpCode::DRAW_MIST: {
+                uint8_t  flags = read_u8();
+                uint32_t color = f32_to_u32_bits(pop());
+                float    bot_w = pop();
+                float    top_w = pop();
+                float    off_x = pop();
+                float    scale = pop();
+                float    h     = pop();
+                float    w     = pop();
+                float    y     = pop();
+                float    x     = pop();
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type       = static_cast<uint32_t>(PrimType::Noise);
+                c.flags      = flags | PRIM_HAS_FILL;
+                c.fill_color = color;
+                std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                c.feather    = 1.0f;
+                c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
+                c.params[0] = scale; c.params[1] = off_x; c.params[2] = top_w; c.params[3] = bot_w;
                 break;
             }
 
@@ -961,10 +1005,23 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     constexpr uint32_t MAX_LAYERS = 128;
     constexpr uint32_t MAX_POST   = 64;
 
-    DrawCmd*    cmds   = arena.alloc<DrawCmd>(MAX_CMDS);
-    PathSeg*    segs   = arena.alloc<PathSeg>(MAX_SEGS);
     LayerSlice* layers = arena.alloc<LayerSlice>(MAX_LAYERS);
     PostPass*   posts  = arena.alloc<PostPass>(MAX_POST);
+    if (!layers || !posts) {
+        out_error = "FrameArena capacity exceeded";
+        return false;
+    }
+
+    const size_t avail     = arena.remaining();
+    const size_t reserve   = 32768; // Reserve room for interpolated text scratch
+    const size_t usable    = (avail > reserve) ? (avail - reserve) : 0;
+    const uint32_t dyn_max_cmds = std::min<uint32_t>(
+        MAX_CMDS, static_cast<uint32_t>((usable * 5u) / (8u * sizeof(DrawCmd))));
+    const uint32_t dyn_max_segs = std::min<uint32_t>(
+        MAX_SEGS, static_cast<uint32_t>((usable * 3u) / (8u * sizeof(PathSeg))));
+
+    DrawCmd* cmds = dyn_max_cmds ? arena.alloc<DrawCmd>(dyn_max_cmds) : nullptr;
+    PathSeg* segs = dyn_max_segs ? arena.alloc<PathSeg>(dyn_max_segs) : nullptr;
 
     if (!cmds || !segs || !layers || !posts) {
         out_error = "FrameArena capacity exceeded";
@@ -1001,8 +1058,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
 
     if (!eval_shot_slice(prog, font, shot_a, out_packet.time_sec, out_packet.frame_index,
                          arena,
-                         cmds, cmd_count, MAX_CMDS,
-                         segs, seg_count, MAX_SEGS,
+                         cmds, cmd_count, dyn_max_cmds,
+                         segs, seg_count, dyn_max_segs,
                          layers, layer_count, MAX_LAYERS,
                          posts, post_count, MAX_POST,
                          out_packet.shots[0], active_cap_str, out_error)) {
@@ -1025,8 +1082,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             float shot_b_eval_time = shot_b.start_sec + (out_packet.time_sec - trans_start);
             if (!eval_shot_slice(prog, font, shot_b, shot_b_eval_time, out_packet.frame_index,
                                  arena,
-                                 cmds, cmd_count, MAX_CMDS,
-                                 segs, seg_count, MAX_SEGS,
+                                 cmds, cmd_count, dyn_max_cmds,
+                                 segs, seg_count, dyn_max_segs,
                                  layers, layer_count, MAX_LAYERS,
                                  posts, post_count, MAX_POST,
                                  out_packet.shots[1], cap_b, out_error)) {
@@ -1048,7 +1105,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         }
     }
 
-    if (active_cap_str && !active_cap_str->empty() && cmd_count + 2 < MAX_CMDS) {
+    if (active_cap_str && !active_cap_str->empty() && cmd_count + 2 < dyn_max_cmds) {
         out_packet.active_caption    = active_cap_str->c_str();
         out_packet.has_caption_layer = true;
 
@@ -1057,6 +1114,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         capL.name_hash  = fnv1a_hash("__caption_overlay");
         capL.blend      = BlendMode::Normal;
         capL.opacity    = 1.0f;
+        capL.dissolve   = 1.0f;
         capL.cmd_offset = cmd_count;
 
         const float text_size  = std::max(20.0f, float(prog.height) * 0.032f);
@@ -1084,7 +1142,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                              text_size, 0.5f,
                              pack_rgba(246, 243, 236, 255),
                              PRIM_SCREEN_SPACE,
-                             id.m, cmds, cmd_count, MAX_CMDS);
+                             id.m, cmds, cmd_count, dyn_max_cmds);
 
         capL.cmd_count = cmd_count - capL.cmd_offset;
     }

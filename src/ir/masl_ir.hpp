@@ -31,6 +31,7 @@ public:
     }
 
     size_t bytes_used() const noexcept { return offset_; }
+    size_t remaining() const noexcept { return capacity_ > offset_ ? (capacity_ - offset_) : 0; }
 
 private:
     uint8_t* base_;
@@ -45,7 +46,8 @@ enum class PrimType : uint32_t {
     Line        = 4,
     Glyph       = 5,
     Blit        = 6,
-    Path        = 7
+    Path        = 7,
+    Noise       = 8
 };
 
 enum PrimFlags : uint32_t {
@@ -53,7 +55,9 @@ enum PrimFlags : uint32_t {
     PRIM_HAS_FILL     = 1 << 0,
     PRIM_HAS_STROKE   = 1 << 1,
     PRIM_SCREEN_SPACE = 1 << 2,
-    PRIM_GRADIENT_V   = 1 << 3
+    PRIM_GRADIENT_V   = 1 << 3,
+    PRIM_EXP_FALLOFF  = 1 << 4,
+    PRIM_MOON_SURFACE = 1 << 5
 };
 
 constexpr uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noexcept {
@@ -105,17 +109,29 @@ enum class BlendMode : uint32_t {
     Screen   = 2,
     Overlay  = 3,
     Mask     = 4,
-    Cutout   = 5
+    Cutout   = 5,
+    Additive = 6
+};
+
+enum class LayerShadeMode : uint32_t {
+    None    = 0,
+    TreeRim = 1,
+    HillRim = 2
 };
 
 struct LayerSlice {
-    uint32_t  name_hash;
-    BlendMode blend;
-    float     opacity;
-    uint32_t  cmd_offset;
-    uint32_t  cmd_count;
-    uint32_t  clear_color;
-    bool      has_clear;
+    uint32_t       name_hash;
+    BlendMode      blend;
+    float          opacity;
+    uint32_t       cmd_offset;
+    uint32_t       cmd_count;
+    uint32_t       clear_color;
+    bool           has_clear;
+    float          blur_radius;
+    float          dissolve;
+    float          sway_px;
+    float          flutter_time;
+    LayerShadeMode shade_mode;
 };
 
 enum class PostOpType : uint32_t {

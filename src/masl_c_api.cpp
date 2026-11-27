@@ -176,6 +176,7 @@ void masl_hud_begin(masl_engine_t* engine) {
     engine->packet.hud_layer.name_hash  = 0x48554431u;
     engine->packet.hud_layer.blend      = masl::BlendMode::Normal;
     engine->packet.hud_layer.opacity    = 1.0f;
+    engine->packet.hud_layer.dissolve   = 1.0f;
     engine->packet.hud_layer.cmd_offset = engine->packet.command_count;
 }
 

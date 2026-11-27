@@ -42,11 +42,14 @@ private:
     uint32_t blend_prog_ = 0;
     uint32_t post_prog_  = 0;
     uint32_t trans_prog_ = 0;
+    uint32_t blur_prog_  = 0;
+    uint32_t shade_prog_ = 0;
 
     uint32_t layer_fbo_  = 0, layer_tex_  = 0;
     uint32_t scene_fbo_  = 0, scene_tex_  = 0;
     uint32_t shot_b_fbo_ = 0, shot_b_tex_ = 0;
     uint32_t ping_fbo_   = 0, ping_tex_   = 0;
+    uint32_t temp_fbo_   = 0, temp_tex_   = 0;
 
     void create_fallback_font_atlas();
     void sync_font_atlas_if_needed(const FramePacket& pkt);
