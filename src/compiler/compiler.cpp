@@ -276,6 +276,7 @@ private:
     std::unordered_map<std::string, uint32_t> assets_;
     std::unordered_map<std::string, uint8_t>  locals_;
     uint8_t next_local_ = 0;
+    uint8_t max_local_  = 0;
 
     void parse_top_level(float& timeline_cursor) {
         while (!check(TokKind::End)) {
@@ -316,8 +317,19 @@ private:
         if (next_local_ >= 250) {
             error("Too many local variables in single shot/rig");
         }
-        return next_local_++;
+        uint8_t slot = next_local_++;
+        if (next_local_ > max_local_) {
+            max_local_ = next_local_;
+        }
+        return slot;
     }
+
+    struct TempScope {
+        Compiler& c;
+        uint8_t   mark;
+        explicit TempScope(Compiler& comp) : c(comp), mark(comp.next_local_) {}
+        ~TempScope() { c.next_local_ = mark; }
+    };
 
     uint16_t add_f32(float v) {
         for (uint16_t i = 0; i < prog_.f32_pool.size(); ++i) {
@@ -539,6 +551,7 @@ private:
 
         locals_.clear();
         next_local_ = 0;
+        max_local_  = 0;
 
         uint8_t param_count = 0;
         if (!check(TokKind::RParen)) {
@@ -560,7 +573,7 @@ private:
         parse_block();
         emit_op(OpCode::RET_RIG);
 
-        prog_.rigs[rig_slot].local_count = next_local_;
+        prog_.rigs[rig_slot].local_count = max_local_;
     }
 
     void parse_shot(float& timeline_cursor) {
@@ -576,6 +589,7 @@ private:
 
         locals_.clear();
         next_local_ = 0;
+        max_local_  = 0;
 
         uint32_t entry = static_cast<uint32_t>(prog_.code.size());
         parse_block();
@@ -585,7 +599,7 @@ private:
         if (trans.duration_sec > d * 0.9f) {
             trans.duration_sec = d * 0.9f;
         }
-        prog_.shots.push_back({std::string(name.text), timeline_cursor, d, entry, next_local_, trans});
+        prog_.shots.push_back({std::string(name.text), timeline_cursor, d, entry, max_local_, trans});
         timeline_cursor += d;
     }
 
@@ -669,6 +683,7 @@ private:
     }
 
     void parse_camera() {
+        TempScope temp_scope(*this);
         expect(TokKind::LBrace, "Expected '{' after camera");
         uint8_t tmp_zoom = alloc_temp_local();
         uint8_t tmp_px   = alloc_temp_local();
@@ -699,6 +714,7 @@ private:
     }
 
     void parse_vec2_expr(uint8_t out_x, uint8_t out_y) {
+        TempScope temp_scope(*this);
         expect(TokKind::LParen, "Expected '(' for 2D vector");
         uint8_t x0 = alloc_temp_local(), y0 = alloc_temp_local();
         parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(x0);
@@ -806,6 +822,7 @@ private:
         emit_u16(add_str(name.text));
         emit_u8(static_cast<uint8_t>(blend));
         emit_u8(static_cast<uint8_t>(shade));
+        next_local_ = opacity_slot;
 
         parse_block();
 
@@ -813,6 +830,7 @@ private:
     }
 
     void parse_path_block() {
+        TempScope temp_scope(*this);
         uint8_t flags       = PRIM_NONE;
         uint8_t fill_slot   = alloc_temp_local();
         uint8_t stroke_slot = alloc_temp_local();
@@ -896,6 +914,7 @@ private:
     }
 
     void parse_post() {
+        TempScope temp_scope(*this);
         expect(TokKind::LBrace, "Expected '{' after post");
         while (!check(TokKind::RBrace) && !check(TokKind::End)) {
             const Token& fn = expect(TokKind::Ident, "Expected post-processing pass name");
@@ -1063,6 +1082,7 @@ private:
             if (match(TokKind::Comma)) {
                 parse_expr();
             } else {
+                TempScope scale_tmp(*this);
                 uint8_t s = alloc_temp_local();
                 emit_op(OpCode::STORE_LOCAL); emit_u8(s);
                 emit_op(OpCode::LOAD_LOCAL);  emit_u8(s);
@@ -1109,6 +1129,7 @@ private:
     }
 
     void parse_polygon() {
+        TempScope temp_scope(*this);
         emit_op(OpCode::BEGIN_PATH);
         int pt_idx = 0;
         while (check(TokKind::LParen)) {
@@ -1167,6 +1188,7 @@ private:
     }
 
     void parse_bezier() {
+        TempScope temp_scope(*this);
         emit_op(OpCode::BEGIN_PATH);
 
         expect(TokKind::LParen, "Expected '(x0, y0)' in bezier()");
@@ -1224,6 +1246,7 @@ private:
     }
 
     void parse_blit() {
+        TempScope temp_scope(*this);
         if (check(TokKind::Ident)) {
             const Token& id = advance();
             auto it = assets_.find(std::string(id.text));
@@ -1466,6 +1489,7 @@ private:
     }
 
     void parse_text() {
+        TempScope temp_scope(*this);
         const Token& str_tok = expect(TokKind::String, "Expected string literal as first argument to text()");
         expect(TokKind::Comma, "Expected ',' after text string");
         parse_expr();
@@ -1556,6 +1580,7 @@ private:
     }
 
     void parse_mist() {
+        TempScope temp_scope(*this);
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         parse_expr(); expect(TokKind::Comma, "Expected ','");
@@ -1594,6 +1619,7 @@ private:
     }
 
     void parse_gradient_rect() {
+        TempScope temp_scope(*this);
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         parse_expr(); expect(TokKind::Comma, "Expected ','");
@@ -1639,6 +1665,7 @@ private:
     }
 
     void parse_rect_like(bool rounded) {
+        TempScope temp_scope(*this);
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         parse_expr(); expect(TokKind::Comma, "Expected ','");
@@ -1680,6 +1707,7 @@ private:
     }
 
     void parse_circle() {
+        TempScope temp_scope(*this);
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         if (check(TokKind::Ident) && toks_[idx_ + 1].kind == TokKind::Colon) {
@@ -1743,6 +1771,7 @@ private:
     }
 
     void parse_line() {
+        TempScope temp_scope(*this);
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         parse_expr(); expect(TokKind::Comma, "Expected ','");

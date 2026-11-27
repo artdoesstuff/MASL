@@ -575,13 +575,21 @@ int main(int argc, char** argv) {
 
         audio.sync(state.playhead, state.paused || state.scrubbing);
 
+        static std::string last_eval_err;
         const void* packet = masl_eval_frame(engine, static_cast<float>(state.playhead));
         if (packet) {
+            last_eval_err.clear();
             emit_timeline_hud(engine, state);
             masl_gl_render(gl, packet);
             int fb_w = 0, fb_h = 0;
             glfwGetFramebufferSize(win, &fb_w, &fb_h);
             masl_gl_blit_to_screen(gl, uint32_t(fb_w), uint32_t(fb_h));
+        } else {
+            const char* err = masl_get_error(engine);
+            if (err && last_eval_err != err) {
+                last_eval_err = err;
+                std::fprintf(stderr, "[MASL] Eval error at t=%.3fs: %s\n", state.playhead, err);
+            }
         }
 
         glfwSwapBuffers(win);

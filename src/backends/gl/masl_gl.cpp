@@ -725,17 +725,17 @@ void main() {
         for (int k = 0; k < 16; ++k) {
             float ang = float(k) * 0.392699082;
             vec2 dir = vec2(cos(ang), sin(ang));
-            vec3 s1a = texture(uTex, clamp(vUV + dir * 3.0 * px, 0.0, 1.0)).rgb;
-            vec3 s1b = texture(uTex, clamp(vUV + dir * 6.5 * px, 0.0, 1.0)).rgb;
-            vec3 s2a = texture(uTex, clamp(vUV + dir * 12.0 * px, 0.0, 1.0)).rgb;
-            vec3 s2b = texture(uTex, clamp(vUV + dir * 20.0 * px, 0.0, 1.0)).rgb;
+            vec3 s1a = texture(uTex, clamp(vUV + dir * 3.5 * px, 0.0, 1.0)).rgb;
+            vec3 s1b = texture(uTex, clamp(vUV + dir * 7.5 * px, 0.0, 1.0)).rgb;
+            vec3 s2a = texture(uTex, clamp(vUV + dir * 13.0 * px, 0.0, 1.0)).rgb;
+            vec3 s2b = texture(uTex, clamp(vUV + dir * 24.0 * px, 0.0, 1.0)).rgb;
             innerSum += max(s1a - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
             innerSum += max(s1b - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
             outerSum += max(s2a - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
             outerSum += max(s2b - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
         }
         vec3 bSelf = max(col.rgb - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
-        vec3 bloom = (innerSum / 32.0) * 0.55 + (outerSum / 32.0) * 0.45 + bSelf * 0.08;
+        vec3 bloom = ((innerSum / 32.0) * 0.55 + (outerSum / 32.0) * 0.45) * 0.72 + bSelf * 0.06;
         col.rgb += bloom * inten;
     } else if (uOp == 8) {
         float strength = (uParams.x > 0.0) ? uParams.x : 0.55;
@@ -1011,6 +1011,15 @@ void OpenGLRenderer::draw_layer_cmds(const FramePacket& pkt,
 
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, cmd_tbo_tex_);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, font_tex_);
+    if (pkt.path_seg_count > 0) {
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_BUFFER, seg_tbo_tex_);
+    }
 
     glUseProgram(sdf_prog_);
     glUniform1i(glGetUniformLocation(sdf_prog_, "uCommands"), 0);
