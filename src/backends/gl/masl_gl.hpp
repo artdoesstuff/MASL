@@ -27,26 +27,36 @@ private:
     uint32_t width_  = 0;
     uint32_t height_ = 0;
 
-    uint32_t empty_vao_   = 0;
-    uint32_t cmd_tbo_buf_ = 0;
-    uint32_t cmd_tbo_tex_ = 0;
-    uint32_t seg_tbo_buf_ = 0;
-    uint32_t seg_tbo_tex_ = 0;
-    uint32_t font_tex_    = 0;
+    uint32_t empty_vao_    = 0;
+    uint32_t cmd_tbo_buf_  = 0;
+    uint32_t cmd_tbo_tex_  = 0;
+    uint32_t seg_tbo_buf_  = 0;
+    uint32_t seg_tbo_tex_  = 0;
+    uint32_t font_tex_     = 0;
     uint32_t fallback_tex_ = 0;
     uint32_t asset_textures_[MAX_ASSETS]{};
 
-    uint32_t sdf_prog_    = 0;
-    uint32_t blend_prog_  = 0;
-    uint32_t post_prog_   = 0;
+    uint32_t sdf_prog_   = 0;
+    uint32_t blend_prog_ = 0;
+    uint32_t post_prog_  = 0;
+    uint32_t trans_prog_ = 0;
 
-    uint32_t layer_fbo_   = 0, layer_tex_ = 0;
-    uint32_t scene_fbo_   = 0, scene_tex_ = 0;
-    uint32_t ping_fbo_    = 0, ping_tex_  = 0;
+    uint32_t layer_fbo_  = 0, layer_tex_  = 0;
+    uint32_t scene_fbo_  = 0, scene_tex_  = 0;
+    uint32_t shot_b_fbo_ = 0, shot_b_tex_ = 0;
+    uint32_t ping_fbo_   = 0, ping_tex_   = 0;
 
     void create_font_atlas();
     void rebuild_targets();
     void destroy_targets();
+
+    void draw_layer_cmds(const FramePacket& pkt,
+                         const LayerSlice& layer,
+                         const float cam_xform[6]);
+    void render_shot_to_target(const FramePacket& pkt,
+                               const ShotSlice& shot,
+                               uint32_t& dst_fbo,
+                               uint32_t& dst_tex);
 };
 
 } // namespace masl

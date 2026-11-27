@@ -45,7 +45,7 @@ enum class PrimType : uint32_t {
     Line        = 4,
     Glyph       = 5,
     Blit        = 6,
-    Path        = 7  // Closed/open polygon & quadratic Bezier path
+    Path        = 7
 };
 
 enum PrimFlags : uint32_t {
@@ -139,6 +139,31 @@ struct CameraState {
     float zoom;
 };
 
+enum class TransitionType : uint32_t {
+    None       = 0,
+    Crossfade  = 1,
+    DipToColor = 2,
+    Wipe       = 3,
+    Slide      = 4
+};
+
+struct alignas(16) TransitionDesc {
+    TransitionType type;
+    float          progress;   // Eased [0.0 .. 1.0]
+    float          angle_rad;  // Direction for Wipe / Slide
+    float          feather;    // Edge softness for Wipe
+    uint32_t       color;      // Packed RGBA8 for DipToColor
+    uint32_t       pad[3];
+};
+
+struct ShotSlice {
+    CameraState camera;
+    uint32_t    layer_offset;
+    uint32_t    layer_count;
+    uint32_t    post_offset;
+    uint32_t    post_count;
+};
+
 struct FramePacket {
     uint32_t          width;
     uint32_t          height;
@@ -158,6 +183,12 @@ struct FramePacket {
     const PostPass*   post_passes;
     uint32_t          post_count;
 
+    ShotSlice         shots[2];
+    uint32_t          shot_count;
+    TransitionDesc    transition;
+
+    LayerSlice        caption_layer;
+    bool              has_caption_layer;
     const char*       active_caption;
 };
 

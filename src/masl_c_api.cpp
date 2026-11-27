@@ -1,26 +1,27 @@
-#include "../include/masl.h"
+#include "masl.h"
 #include "backends/gl/masl_gl.hpp"
 #include "compiler/compiler.hpp"
+#include "ir/masl_ir.hpp"
 #include "vm/vm.hpp"
+#include <string>
 #include <vector>
 
 struct masl_engine {
     std::vector<uint8_t>  arena_storage;
     masl::FrameArena      arena;
     masl::CompiledProgram program;
-    masl::VirtualMachine  vm;
-    masl::FramePacket     last_packet{};
+    masl::FramePacket     packet{};
     std::string           last_error;
 
     explicit masl_engine(size_t arena_bytes)
-        : arena_storage(arena_bytes),
+        : arena_storage(arena_bytes > 0 ? arena_bytes : (4 * 1024 * 1024)),
           arena(arena_storage.data(), arena_storage.size()) {}
 };
 
 extern "C" {
 
 masl_engine_t* masl_create(size_t frame_arena_bytes) {
-    return new masl_engine(frame_arena_bytes ? frame_arena_bytes : (2 * 1024 * 1024));
+    return new masl_engine(frame_arena_bytes);
 }
 
 void masl_destroy(masl_engine_t* engine) {
@@ -36,7 +37,8 @@ bool masl_compile(masl_engine_t* engine, const char* source, size_t length) {
 }
 
 const char* masl_get_error(const masl_engine_t* engine) {
-    return engine ? engine->last_error.c_str() : "";
+    if (!engine) return "Null engine";
+    return engine->last_error.c_str();
 }
 
 masl_info_t masl_get_info(const masl_engine_t* engine) {
@@ -49,6 +51,33 @@ masl_info_t masl_get_info(const masl_engine_t* engine) {
     info.shot_count         = static_cast<uint32_t>(engine->program.shots.size());
     info.asset_count        = static_cast<uint32_t>(engine->program.assets.size());
     return info;
+}
+
+const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {
+    if (!engine) return nullptr;
+    engine->last_error.clear();
+    if (!masl::VirtualMachine::eval(engine->program,
+                                    time_sec,
+                                    engine->arena,
+                                    engine->packet,
+                                    engine->last_error)) {
+        return nullptr;
+    }
+    return &engine->packet;
+}
+
+const char* masl_get_active_caption(const masl_engine_t* engine) {
+    if (!engine || !engine->packet.active_caption) return "";
+    return engine->packet.active_caption;
+}
+
+masl_gl_renderer_t* masl_gl_create(uint32_t width, uint32_t height) {
+    return reinterpret_cast<masl_gl_renderer_t*>(new masl::OpenGLRenderer(width, height));
+}
+
+void masl_gl_resize(masl_gl_renderer_t* gl, uint32_t width, uint32_t height) {
+    if (!gl) return;
+    reinterpret_cast<masl::OpenGLRenderer*>(gl)->resize(width, height);
 }
 
 bool masl_gl_upload_image_rgba(masl_gl_renderer_t* gl,
@@ -78,46 +107,24 @@ void masl_gl_sync_assets(masl_gl_renderer_t* gl, const masl_engine_t* engine) {
     }
 }
 
-const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {
-    if (!engine) return nullptr;
-    if (!engine->vm.eval(engine->program, time_sec, engine->arena,
-                         engine->last_packet, engine->last_error)) {
-        return nullptr;
-    }
-    return &engine->last_packet;
-}
-
-const char* masl_get_active_caption(const masl_engine_t* engine) {
-    return (engine && engine->last_packet.active_caption)
-               ? engine->last_packet.active_caption
-               : "";
-}
-
-masl_gl_renderer_t* masl_gl_create(uint32_t width, uint32_t height) {
-    return reinterpret_cast<masl_gl_renderer_t*>(new masl::OpenGLRenderer(width, height));
-}
-
-void masl_gl_resize(masl_gl_renderer_t* gl, uint32_t width, uint32_t height) {
-    if (gl) reinterpret_cast<masl::OpenGLRenderer*>(gl)->resize(width, height);
-}
-
 void masl_gl_render(masl_gl_renderer_t* gl, const void* frame_packet) {
-    if (gl && frame_packet) {
-        reinterpret_cast<masl::OpenGLRenderer*>(gl)->render(
-            *static_cast<const masl::FramePacket*>(frame_packet));
-    }
+    if (!gl || !frame_packet) return;
+    reinterpret_cast<masl::OpenGLRenderer*>(gl)->render(
+        *reinterpret_cast<const masl::FramePacket*>(frame_packet));
+}
+
+void masl_gl_blit_to_screen(masl_gl_renderer_t* gl, uint32_t window_w, uint32_t window_h) {
+    if (!gl) return;
+    reinterpret_cast<masl::OpenGLRenderer*>(gl)->blit_to_screen(window_w, window_h);
 }
 
 uint32_t masl_gl_get_output_texture(const masl_gl_renderer_t* gl) {
-    return gl ? reinterpret_cast<const masl::OpenGLRenderer*>(gl)->output_texture() : 0;
+    if (!gl) return 0;
+    return reinterpret_cast<const masl::OpenGLRenderer*>(gl)->output_texture();
 }
 
 void masl_gl_destroy(masl_gl_renderer_t* gl) {
     delete reinterpret_cast<masl::OpenGLRenderer*>(gl);
-}
-
-void masl_gl_blit_to_screen(masl_gl_renderer_t* gl, uint32_t window_w, uint32_t window_h) {
-    if (gl) reinterpret_cast<masl::OpenGLRenderer*>(gl)->blit_to_screen(window_w, window_h);
 }
 
 } // extern "C"

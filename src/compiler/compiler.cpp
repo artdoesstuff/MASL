@@ -1,5 +1,6 @@
 #include "compiler.hpp"
 #include "../ir/masl_ir.hpp"
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -16,8 +17,8 @@ enum class TokKind {
     Arrow, DotDot,
     Plus, Minus, Star, Slash, Percent,
     Eq, EqEq, BangEq, Lt, Le, Gt, Ge,
-    KwCanvas, KwPalette, KwAssets, KwRig, KwShot, KwCamera,
-    KwLayer, KwPost, KwCaption, KwPath,
+    KwCanvas, KwPalette, KwAssets, KwRig, KwShot, KwTransition, KwCamera,
+    KwLayer, KwPost, KwCaption, KwPath, KwKeyframes,
     KwLet, KwIf, KwElse, KwWhile,
     KwOver, KwEase
 };
@@ -25,9 +26,9 @@ enum class TokKind {
 struct Token {
     TokKind          kind;
     std::string_view text;
-    double           num_val = 0.0;
+    double           num_val   = 0.0;
     uint32_t         color_val = 0;
-    int              line = 1;
+    int              line      = 1;
 };
 
 class Lexer {
@@ -176,22 +177,24 @@ private:
     }
 
     static TokKind classify_ident(std::string_view id) {
-        if (id == "canvas")  return TokKind::KwCanvas;
-        if (id == "palette") return TokKind::KwPalette;
-        if (id == "assets")  return TokKind::KwAssets;
-        if (id == "rig")     return TokKind::KwRig;
-        if (id == "shot")    return TokKind::KwShot;
-        if (id == "camera")  return TokKind::KwCamera;
-        if (id == "layer")   return TokKind::KwLayer;
-        if (id == "post")    return TokKind::KwPost;
-        if (id == "caption") return TokKind::KwCaption;
-        if (id == "path")    return TokKind::KwPath;
-        if (id == "let")     return TokKind::KwLet;
-        if (id == "if")      return TokKind::KwIf;
-        if (id == "else")    return TokKind::KwElse;
-        if (id == "while")   return TokKind::KwWhile;
-        if (id == "over")    return TokKind::KwOver;
-        if (id == "ease")    return TokKind::KwEase;
+        if (id == "canvas")     return TokKind::KwCanvas;
+        if (id == "palette")    return TokKind::KwPalette;
+        if (id == "assets")     return TokKind::KwAssets;
+        if (id == "rig")        return TokKind::KwRig;
+        if (id == "shot")       return TokKind::KwShot;
+        if (id == "transition") return TokKind::KwTransition;
+        if (id == "camera")     return TokKind::KwCamera;
+        if (id == "layer")      return TokKind::KwLayer;
+        if (id == "post")       return TokKind::KwPost;
+        if (id == "caption")    return TokKind::KwCaption;
+        if (id == "path")       return TokKind::KwPath;
+        if (id == "keyframes")  return TokKind::KwKeyframes;
+        if (id == "let")        return TokKind::KwLet;
+        if (id == "if")         return TokKind::KwIf;
+        if (id == "else")       return TokKind::KwElse;
+        if (id == "while")      return TokKind::KwWhile;
+        if (id == "over")       return TokKind::KwOver;
+        if (id == "ease")       return TokKind::KwEase;
         return TokKind::Ident;
     }
 };
@@ -319,7 +322,6 @@ private:
     }
 
     void parse_assets() {
-        // assets { hero: "assets/hero.tga", plate_1: 1 }
         expect(TokKind::LBrace, "Expected '{' after assets");
         while (!check(TokKind::RBrace) && !check(TokKind::End)) {
             const Token& name = expect(TokKind::Ident, "Expected asset identifier");
@@ -373,6 +375,11 @@ private:
         const Token& dur = expect(TokKind::Number, "Expected shot duration");
         expect(TokKind::RParen, "Expected ')' after shot duration");
 
+        TransitionSpec trans{};
+        if (match(TokKind::KwTransition)) {
+            trans = parse_transition_spec();
+        }
+
         locals_.clear();
         next_local_ = 0;
 
@@ -381,8 +388,54 @@ private:
         emit_op(OpCode::HALT);
 
         float d = static_cast<float>(dur.num_val);
-        prog_.shots.push_back({std::string(name.text), timeline_cursor, d, entry, next_local_});
+        if (trans.duration_sec > d * 0.9f) {
+            trans.duration_sec = d * 0.9f;
+        }
+        prog_.shots.push_back({std::string(name.text), timeline_cursor, d, entry, next_local_, trans});
         timeline_cursor += d;
+    }
+
+    TransitionSpec parse_transition_spec() {
+        TransitionSpec spec{};
+        const Token& mode_tok = expect(TokKind::Ident, "Expected transition mode (crossfade, dip_to_black, wipe, slide)");
+        if (mode_tok.text == "crossfade")                                    spec.mode = TransitionMode::Crossfade;
+        else if (mode_tok.text == "dip_to_black" || mode_tok.text == "dip")  spec.mode = TransitionMode::DipToColor;
+        else if (mode_tok.text == "wipe")                                    spec.mode = TransitionMode::Wipe;
+        else if (mode_tok.text == "slide")                                   spec.mode = TransitionMode::Slide;
+        else error("Unknown transition mode: " + std::string(mode_tok.text));
+
+        expect(TokKind::LParen, "Expected '(' after transition mode");
+        const Token& dur_tok = expect(TokKind::Number, "Expected transition duration");
+        spec.duration_sec = static_cast<float>(dur_tok.num_val);
+
+        while (match(TokKind::Comma)) {
+            if (!check(TokKind::Ident) && !check(TokKind::KwEase)) error("Expected transition option (ease, angle, feather, color)");
+            const Token& key = advance();
+            expect(TokKind::Colon, "Expected ':'");
+            if (key.text == "ease") {
+                spec.ease = parse_ease_name();
+            } else if (key.text == "angle") {
+                bool neg = match(TokKind::Minus);
+                const Token& a = expect(TokKind::Number, "Expected angle in degrees");
+                spec.angle_deg = static_cast<float>(neg ? -a.num_val : a.num_val);
+            } else if (key.text == "feather") {
+                const Token& f = expect(TokKind::Number, "Expected feather amount");
+                spec.feather = static_cast<float>(f.num_val);
+            } else if (key.text == "color") {
+                if (check(TokKind::Color)) {
+                    spec.color = advance().color_val;
+                } else {
+                    const Token& c = expect(TokKind::Ident, "Expected color");
+                    auto it = palette_.find(std::string(c.text));
+                    if (it == palette_.end()) error("Unknown palette color: " + std::string(c.text));
+                    spec.color = it->second;
+                }
+            } else {
+                error("Unknown transition option: " + std::string(key.text));
+            }
+        }
+        expect(TokKind::RParen, "Expected ')' closing transition");
+        return spec;
     }
 
     void parse_block() {
@@ -530,7 +583,6 @@ private:
     }
 
     void parse_path_block() {
-        // path(fill: signal, stroke: ink, width: 3) { move_to(...), line_to(...), quad_to(...), cubic_to(...), close() }
         uint8_t flags       = PRIM_NONE;
         uint8_t fill_slot   = next_local_++;
         uint8_t stroke_slot = next_local_++;
@@ -773,11 +825,10 @@ private:
     }
 
     void parse_polygon() {
-        // polygon((x0, y0), (x1, y1), (x2, y2), ..., fill: ..., stroke: ..., width: ...)
         emit_op(OpCode::BEGIN_PATH);
         int pt_idx = 0;
         while (check(TokKind::LParen)) {
-            advance(); // '('
+            advance();
             parse_expr();
             expect(TokKind::Comma, "Expected ',' in polygon vertex");
             parse_expr();
@@ -826,7 +877,6 @@ private:
     }
 
     void parse_bezier() {
-        // bezier((x0, y0), (cx, cy), (x1, y1), width: 4, color: ink)
         emit_op(OpCode::BEGIN_PATH);
 
         expect(TokKind::LParen, "Expected '(x0, y0)' in bezier()");
@@ -878,7 +928,6 @@ private:
     }
 
     void parse_blit() {
-        // blit(asset_name_or_id, x, y, w, h, tint: #FFFFFF, opacity: 1.0, uv: (u0, v0, u1, v1), screen: false)
         if (check(TokKind::Ident)) {
             const Token& id = advance();
             auto it = assets_.find(std::string(id.text));
@@ -888,10 +937,10 @@ private:
             parse_expr();
         }
         expect(TokKind::Comma, "Expected ',' after asset");
-        parse_expr(); expect(TokKind::Comma, "Expected ','"); // x
-        parse_expr(); expect(TokKind::Comma, "Expected ','"); // y
-        parse_expr(); expect(TokKind::Comma, "Expected ','"); // w
-        parse_expr();                                         // h
+        parse_expr(); expect(TokKind::Comma, "Expected ','");
+        parse_expr(); expect(TokKind::Comma, "Expected ','");
+        parse_expr(); expect(TokKind::Comma, "Expected ','");
+        parse_expr();
 
         uint8_t u0_s   = next_local_++, v0_s = next_local_++;
         uint8_t u1_s   = next_local_++, v1_s = next_local_++;
@@ -1192,6 +1241,38 @@ private:
     }
 
     void parse_primary() {
+        if (match(TokKind::KwKeyframes)) {
+            expect(TokKind::LParen, "Expected '(' after keyframes");
+            std::vector<EaseType> segment_eases;
+            uint8_t count = 0;
+
+            while (!check(TokKind::RParen) && !check(TokKind::End)) {
+                if (count >= 32) error("keyframes() supports up to 32 stops");
+                parse_comparison();
+                expect(TokKind::Colon, "Expected ':' after keyframe timestamp");
+                parse_comparison();
+
+                EaseType seg_ease = EaseType::Linear;
+                if (match(TokKind::KwEase)) {
+                    seg_ease = parse_ease_name();
+                }
+                if (count > 0) {
+                    segment_eases.push_back(seg_ease);
+                }
+                ++count;
+                if (!match(TokKind::Comma)) break;
+            }
+            if (count < 2) error("keyframes() requires at least 2 time:value stops");
+            expect(TokKind::RParen, "Expected ')' closing keyframes()");
+
+            emit_op(OpCode::KEYFRAME_EVAL);
+            emit_u8(count);
+            for (EaseType e : segment_eases) {
+                emit_u8(static_cast<uint8_t>(e));
+            }
+            return;
+        }
+
         if (check(TokKind::Number)) { emit_f32(static_cast<float>(advance().num_val)); return; }
         if (match(TokKind::LParen)) { parse_expr(); expect(TokKind::RParen, "Expected ')'"); return; }
         if (check(TokKind::Ident)) {

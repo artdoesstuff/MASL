@@ -195,19 +195,19 @@ void main() {
 
     float pad = t4.y * 0.5 + 3.0;
     vec2 bmin, bmax;
-    if (vType == 1u || vType == 2u) { // Rect / RoundedRect
+    if (vType == 1u || vType == 2u) {
         bmin = t3.xy - vec2(pad);
         bmax = t3.xy + t3.zw + vec2(pad);
-    } else if (vType == 3u) { // Circle
+    } else if (vType == 3u) {
         bmin = t3.xy - vec2(t3.z + pad);
         bmax = t3.xy + vec2(t3.z + pad);
-    } else if (vType == 5u || vType == 6u) { // Glyph / Blit
+    } else if (vType == 5u || vType == 6u) {
         bmin = t3.xy;
         bmax = t3.xy + t3.zw;
-    } else if (vType == 7u) { // Custom Path (vGeom = [min_x, min_y, max_x, max_y])
+    } else if (vType == 7u) {
         bmin = t3.xy - vec2(pad);
         bmax = t3.zw + vec2(pad);
-    } else { // Line
+    } else {
         bmin = min(t3.xy, t3.zw) - vec2(pad);
         bmax = max(t3.xy, t3.zw) + vec2(pad);
     }
@@ -261,7 +261,6 @@ float sd_segment(vec2 p, vec2 a, vec2 b) {
     return length(pa - ba * h);
 }
 
-// Analytical quadratic Bezier distance (Inigo Quilez)
 float sd_bezier(vec2 pos, vec2 A, vec2 B, vec2 C) {
     vec2 a = B - A;
     vec2 b = A - 2.0 * B + C;
@@ -310,14 +309,14 @@ int wind_line(vec2 a, vec2 b, vec2 p) {
 }
 
 void main() {
-    if (vType == 5u) { // Bitmap Glyph
+    if (vType == 5u) {
         float alpha = texture(uFontAtlas, vUV).r;
         if (alpha <= 0.01) discard;
         oColor = vec4(vFillCol.rgb, vFillCol.a * alpha);
         return;
     }
 
-    if (vType == 6u) { // Image Blit
+    if (vType == 6u) {
         vec4 texel = texture(uBlitTex, vUV) * vFillCol;
         if (texel.a <= 0.001) discard;
         oColor = texel;
@@ -334,7 +333,7 @@ void main() {
         d = length(vLocalPos - vGeom.xy) - vGeom.z;
     } else if (vType == 4u) {
         d = sd_segment(vLocalPos, vGeom.xy, vGeom.zw) - vParams.y * 0.5;
-    } else if (vType == 7u) { // Custom Polygon & Quadratic Bezier Path
+    } else if (vType == 7u) {
         int segStart = int(vParams.x + 0.5);
         int segCount = int(vParams.z + 0.5);
         int wn = 0;
@@ -438,28 +437,28 @@ float hash13(vec3 p3) {
 
 void main() {
     vec4 col = texture(uTex, vUV);
-    if (uOp == 1) { // Grain
+    if (uOp == 1) {
         float n = hash13(vec3(gl_FragCoord.xy, uParams.y)) - 0.5;
         col.rgb += n * uParams.x;
-    } else if (uOp == 2) { // Posterize
+    } else if (uOp == 2) {
         float levels = max(2.0, uParams.x);
         col.rgb = floor(col.rgb * levels + 0.5) / levels;
-    } else if (uOp == 3) { // Threshold
+    } else if (uOp == 3) {
         float luma = dot(col.rgb, vec3(0.299, 0.587, 0.114));
         float soft = max(0.001, uParams.y);
         col.rgb = vec3(smoothstep(uParams.x - soft, uParams.x + soft, luma));
-    } else if (uOp == 4) { // ChromaticShift
+    } else if (uOp == 4) {
         vec2 off = uParams.xy / uResolution;
         col.r = texture(uTex, vUV + off).r;
         col.b = texture(uTex, vUV - off).b;
-    } else if (uOp == 5) { // BoxBlur
+    } else if (uOp == 5) {
         vec2 texel = (uParams.x * 0.5) / uResolution;
         vec4 sum = vec4(0.0);
         for (int y = -1; y <= 1; ++y)
             for (int x = -1; x <= 1; ++x)
                 sum += texture(uTex, vUV + vec2(x, y) * texel);
         col = sum / 9.0;
-    } else if (uOp == 6) { // Letterbox
+    } else if (uOp == 6) {
         float curAspect = uResolution.x / max(uResolution.y, 1.0);
         float targetAspect = max(uParams.x, 0.1);
         if (curAspect < targetAspect) {
@@ -468,6 +467,47 @@ void main() {
         }
     }
     oColor = col;
+}
+)GLSL";
+
+const char* kTransitionFS = R"GLSL(
+#version 330 core
+uniform sampler2D uShotA;
+uniform sampler2D uShotB;
+uniform int       uType;
+uniform float     uProgress;
+uniform float     uAngle;
+uniform float     uFeather;
+uniform vec4      uColor;
+in vec2 vUV;
+out vec4 oColor;
+
+void main() {
+    vec2 dir = vec2(cos(uAngle), sin(uAngle));
+
+    if (uType == 1) {
+        oColor = mix(texture(uShotA, vUV), texture(uShotB, vUV), uProgress);
+    } else if (uType == 2) {
+        if (uProgress < 0.5) {
+            float k = uProgress * 2.0;
+            oColor = mix(texture(uShotA, vUV), uColor, k);
+        } else {
+            float k = (uProgress - 0.5) * 2.0;
+            oColor = mix(uColor, texture(uShotB, vUV), k);
+        }
+    } else if (uType == 3) {
+        float proj = dot(vUV - vec2(0.5), dir) + 0.5;
+        float edge = mix(-uFeather, 1.0 + uFeather, uProgress);
+        float mask = 1.0 - smoothstep(edge - uFeather, edge + uFeather, proj);
+        oColor = mix(texture(uShotA, vUV), texture(uShotB, vUV), mask);
+    } else if (uType == 4) {
+        vec2 uvA = vUV - dir * uProgress;
+        vec2 uvB = vUV + dir * (1.0 - uProgress);
+        bool inB = (uvB.x >= 0.0 && uvB.x <= 1.0 && uvB.y >= 0.0 && uvB.y <= 1.0);
+        oColor = inB ? texture(uShotB, uvB) : texture(uShotA, clamp(uvA, 0.0, 1.0));
+    } else {
+        oColor = texture(uShotA, vUV);
+    }
 }
 )GLSL";
 
@@ -503,14 +543,12 @@ void make_fbo(uint32_t w, uint32_t h, uint32_t& fbo, uint32_t& tex) {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 }
 
-// Built-in uncompressed/RLE TGA (24/32-bit) & binary P6 PPM decoder
 bool decode_tga_or_ppm(const char* path, uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_rgba) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (data.size() < 12) return false;
 
-    // Check binary P6 PPM ("P6\n...")
     if (data[0] == 'P' && data[1] == '6' && (data[2] == '\n' || data[2] == '\r' || data[2] == ' ')) {
         size_t pos = 2;
         auto next_int = [&]() -> int {
@@ -527,7 +565,7 @@ bool decode_tga_or_ppm(const char* path, uint32_t& out_w, uint32_t& out_h, std::
         };
         int w = next_int(), h = next_int(), maxv = next_int();
         if (w <= 0 || h <= 0 || maxv <= 0 || pos >= data.size()) return false;
-        ++pos; // Single whitespace after maxv
+        ++pos;
         size_t rgb_bytes = size_t(w) * size_t(h) * 3;
         if (pos + rgb_bytes > data.size()) return false;
         out_w = uint32_t(w);
@@ -542,7 +580,6 @@ bool decode_tga_or_ppm(const char* path, uint32_t& out_w, uint32_t& out_h, std::
         return true;
     }
 
-    // Parse 18-byte TGA header (image_type 2 = uncompressed true-color, 10 = RLE true-color)
     if (data.size() < 18) return false;
     uint8_t id_len   = data[0];
     uint8_t img_type = data[2];
@@ -579,7 +616,6 @@ bool decode_tga_or_ppm(const char* path, uint32_t& out_w, uint32_t& out_h, std::
         return true;
     }
 
-    // RLE true-color TGA (type 10)
     size_t idx = 0;
     while (idx < px_count && src_pos < data.size()) {
         uint8_t pkt = data[src_pos++];
@@ -615,7 +651,6 @@ OpenGLRenderer::OpenGLRenderer(uint32_t width, uint32_t height)
     glGenBuffers(1, &seg_tbo_buf_);
     glGenTextures(1, &seg_tbo_tex_);
 
-    // 1x1 white fallback texture for unbound blit asset IDs
     uint8_t white[4] = {255, 255, 255, 255};
     glGenTextures(1, &fallback_tex_);
     glBindTexture(GL_TEXTURE_2D, fallback_tex_);
@@ -626,6 +661,7 @@ OpenGLRenderer::OpenGLRenderer(uint32_t width, uint32_t height)
     sdf_prog_   = compile_program(kSdfPrimVS, kSdfPrimFS);
     blend_prog_ = compile_program(kFullScreenVS, kBlendFS);
     post_prog_  = compile_program(kFullScreenVS, kPostFS);
+    trans_prog_ = compile_program(kFullScreenVS, kTransitionFS);
 
     create_font_atlas();
     rebuild_targets();
@@ -639,6 +675,7 @@ OpenGLRenderer::~OpenGLRenderer() {
     glDeleteProgram(sdf_prog_);
     glDeleteProgram(blend_prog_);
     glDeleteProgram(post_prog_);
+    glDeleteProgram(trans_prog_);
     glDeleteTextures(1, &fallback_tex_);
     glDeleteTextures(1, &font_tex_);
     glDeleteTextures(1, &seg_tbo_tex_);
@@ -703,17 +740,19 @@ void OpenGLRenderer::create_font_atlas() {
 
 void OpenGLRenderer::rebuild_targets() {
     destroy_targets();
-    make_fbo(width_, height_, layer_fbo_, layer_tex_);
-    make_fbo(width_, height_, scene_fbo_, scene_tex_);
-    make_fbo(width_, height_, ping_fbo_,  ping_tex_);
+    make_fbo(width_, height_, layer_fbo_,  layer_tex_);
+    make_fbo(width_, height_, scene_fbo_,  scene_tex_);
+    make_fbo(width_, height_, shot_b_fbo_, shot_b_tex_);
+    make_fbo(width_, height_, ping_fbo_,   ping_tex_);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
 void OpenGLRenderer::destroy_targets() {
-    if (layer_fbo_) { glDeleteFramebuffers(1, &layer_fbo_); glDeleteTextures(1, &layer_tex_); }
-    if (scene_fbo_) { glDeleteFramebuffers(1, &scene_fbo_); glDeleteTextures(1, &scene_tex_); }
-    if (ping_fbo_)  { glDeleteFramebuffers(1, &ping_fbo_);  glDeleteTextures(1, &ping_tex_);  }
-    layer_fbo_ = scene_fbo_ = ping_fbo_ = 0;
+    if (layer_fbo_)  { glDeleteFramebuffers(1, &layer_fbo_);  glDeleteTextures(1, &layer_tex_);  }
+    if (scene_fbo_)  { glDeleteFramebuffers(1, &scene_fbo_);  glDeleteTextures(1, &scene_tex_);  }
+    if (shot_b_fbo_) { glDeleteFramebuffers(1, &shot_b_fbo_); glDeleteTextures(1, &shot_b_tex_); }
+    if (ping_fbo_)   { glDeleteFramebuffers(1, &ping_fbo_);   glDeleteTextures(1, &ping_tex_);   }
+    layer_fbo_ = scene_fbo_ = shot_b_fbo_ = ping_fbo_ = 0;
 }
 
 void OpenGLRenderer::resize(uint32_t width, uint32_t height) {
@@ -723,13 +762,121 @@ void OpenGLRenderer::resize(uint32_t width, uint32_t height) {
     rebuild_targets();
 }
 
+void OpenGLRenderer::draw_layer_cmds(const FramePacket& pkt,
+                                     const LayerSlice& L,
+                                     const float cam_xform[6]) {
+    glBindFramebuffer(GL_FRAMEBUFFER, layer_fbo_);
+    if (L.has_clear) {
+        float r = ((L.clear_color >>  0) & 0xFF) / 255.0f;
+        float g = ((L.clear_color >>  8) & 0xFF) / 255.0f;
+        float b = ((L.clear_color >> 16) & 0xFF) / 255.0f;
+        float a = ((L.clear_color >> 24) & 0xFF) / 255.0f;
+        glClearColor(r, g, b, a);
+    } else {
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (L.cmd_count == 0) return;
+
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    glUseProgram(sdf_prog_);
+    glUniform1i(glGetUniformLocation(sdf_prog_, "uCommands"), 0);
+    glUniform1i(glGetUniformLocation(sdf_prog_, "uFontAtlas"), 1);
+    glUniform1i(glGetUniformLocation(sdf_prog_, "uPathSegs"), 2);
+    glUniform1i(glGetUniformLocation(sdf_prog_, "uBlitTex"), 3);
+    glUniform2f(glGetUniformLocation(sdf_prog_, "uResolution"), float(width_), float(height_));
+    glUniform4f(glGetUniformLocation(sdf_prog_, "uCamRow0"),
+                cam_xform[0], cam_xform[2], cam_xform[4], 0.0f);
+    glUniform4f(glGetUniformLocation(sdf_prog_, "uCamRow1"),
+                cam_xform[1], cam_xform[3], cam_xform[5], 0.0f);
+
+    GLint base_loc = glGetUniformLocation(sdf_prog_, "uBaseInstance");
+
+    uint32_t cursor = L.cmd_offset;
+    uint32_t end    = L.cmd_offset + L.cmd_count;
+    while (cursor < end) {
+        const DrawCmd& first = pkt.commands[cursor];
+        bool is_blit = (first.type == static_cast<uint32_t>(PrimType::Blit));
+        uint32_t run = 1;
+
+        if (is_blit) {
+            while (cursor + run < end &&
+                   pkt.commands[cursor + run].type == static_cast<uint32_t>(PrimType::Blit) &&
+                   pkt.commands[cursor + run].asset_id == first.asset_id) {
+                ++run;
+            }
+            uint32_t aid = first.asset_id;
+            uint32_t tex = (aid < MAX_ASSETS && asset_textures_[aid]) ? asset_textures_[aid] : fallback_tex_;
+            glActiveTexture(GL_TEXTURE3);
+            glBindTexture(GL_TEXTURE_2D, tex);
+        } else {
+            while (cursor + run < end &&
+                   pkt.commands[cursor + run].type != static_cast<uint32_t>(PrimType::Blit)) {
+                ++run;
+            }
+        }
+
+        glUniform1i(base_loc, static_cast<int>(cursor));
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, run);
+        cursor += run;
+    }
+
+    glDisable(GL_BLEND);
+}
+
+void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
+                                           const ShotSlice& shot,
+                                           uint32_t& dst_fbo,
+                                           uint32_t& dst_tex) {
+    glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    for (uint32_t i = 0; i < shot.layer_count; ++i) {
+        const LayerSlice& L = pkt.layers[shot.layer_offset + i];
+        draw_layer_cmds(pkt, L, shot.camera.xform);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+        glUseProgram(blend_prog_);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, dst_tex);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, layer_tex_);
+        glUniform1i(glGetUniformLocation(blend_prog_, "uDst"), 0);
+        glUniform1i(glGetUniformLocation(blend_prog_, "uSrc"), 1);
+        glUniform1i(glGetUniformLocation(blend_prog_, "uBlendMode"), static_cast<int>(L.blend));
+        glUniform1f(glGetUniformLocation(blend_prog_, "uOpacity"), L.opacity);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        std::swap(dst_fbo, ping_fbo_);
+        std::swap(dst_tex, ping_tex_);
+    }
+
+    for (uint32_t i = 0; i < shot.post_count; ++i) {
+        const PostPass& P = pkt.post_passes[shot.post_offset + i];
+        glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+        glUseProgram(post_prog_);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, dst_tex);
+        glUniform1i(glGetUniformLocation(post_prog_, "uTex"), 0);
+        glUniform2f(glGetUniformLocation(post_prog_, "uResolution"), float(width_), float(height_));
+        glUniform1i(glGetUniformLocation(post_prog_, "uOp"), static_cast<int>(P.op));
+        glUniform4f(glGetUniformLocation(post_prog_, "uColor"),
+                    ((P.color >>  0) & 0xFF) / 255.0f,
+                    ((P.color >>  8) & 0xFF) / 255.0f,
+                    ((P.color >> 16) & 0xFF) / 255.0f,
+                    ((P.color >> 24) & 0xFF) / 255.0f);
+        glUniform4fv(glGetUniformLocation(post_prog_, "uParams"), 1, P.params);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        std::swap(dst_fbo, ping_fbo_);
+        std::swap(dst_tex, ping_tex_);
+    }
+}
+
 void OpenGLRenderer::render(const FramePacket& pkt) {
     glViewport(0, 0, width_, height_);
     glBindVertexArray(empty_vao_);
-
-    glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo_);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
 
     if (pkt.command_count > 0) {
         glBindBuffer(GL_TEXTURE_BUFFER, cmd_tbo_buf_);
@@ -756,70 +903,42 @@ void OpenGLRenderer::render(const FramePacket& pkt) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, font_tex_);
 
-    for (uint32_t i = 0; i < pkt.layer_count; ++i) {
-        const LayerSlice& L = pkt.layers[i];
-
-        glBindFramebuffer(GL_FRAMEBUFFER, layer_fbo_);
-        if (L.has_clear) {
-            float r = ((L.clear_color >>  0) & 0xFF) / 255.0f;
-            float g = ((L.clear_color >>  8) & 0xFF) / 255.0f;
-            float b = ((L.clear_color >> 16) & 0xFF) / 255.0f;
-            float a = ((L.clear_color >> 24) & 0xFF) / 255.0f;
-            glClearColor(r, g, b, a);
-        } else {
-            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        }
+    if (pkt.shot_count == 0) {
+        glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo_);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return;
+    }
 
-        if (L.cmd_count > 0) {
-            glEnable(GL_BLEND);
-            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    render_shot_to_target(pkt, pkt.shots[0], scene_fbo_, scene_tex_);
 
-            glUseProgram(sdf_prog_);
-            glUniform1i(glGetUniformLocation(sdf_prog_, "uCommands"), 0);
-            glUniform1i(glGetUniformLocation(sdf_prog_, "uFontAtlas"), 1);
-            glUniform1i(glGetUniformLocation(sdf_prog_, "uPathSegs"), 2);
-            glUniform1i(glGetUniformLocation(sdf_prog_, "uBlitTex"), 3);
-            glUniform2f(glGetUniformLocation(sdf_prog_, "uResolution"), float(width_), float(height_));
-            glUniform4f(glGetUniformLocation(sdf_prog_, "uCamRow0"),
-                        pkt.camera.xform[0], pkt.camera.xform[2], pkt.camera.xform[4], 0.0f);
-            glUniform4f(glGetUniformLocation(sdf_prog_, "uCamRow1"),
-                        pkt.camera.xform[1], pkt.camera.xform[3], pkt.camera.xform[5], 0.0f);
+    if (pkt.shot_count == 2 && pkt.transition.type != TransitionType::None) {
+        render_shot_to_target(pkt, pkt.shots[1], shot_b_fbo_, shot_b_tex_);
 
-            GLint base_loc = glGetUniformLocation(sdf_prog_, "uBaseInstance");
+        glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+        glUseProgram(trans_prog_);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, scene_tex_);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, shot_b_tex_);
+        glUniform1i(glGetUniformLocation(trans_prog_, "uShotA"), 0);
+        glUniform1i(glGetUniformLocation(trans_prog_, "uShotB"), 1);
+        glUniform1i(glGetUniformLocation(trans_prog_, "uType"), static_cast<int>(pkt.transition.type));
+        glUniform1f(glGetUniformLocation(trans_prog_, "uProgress"), pkt.transition.progress);
+        glUniform1f(glGetUniformLocation(trans_prog_, "uAngle"), pkt.transition.angle_rad);
+        glUniform1f(glGetUniformLocation(trans_prog_, "uFeather"), pkt.transition.feather);
+        glUniform4f(glGetUniformLocation(trans_prog_, "uColor"),
+                    ((pkt.transition.color >>  0) & 0xFF) / 255.0f,
+                    ((pkt.transition.color >>  8) & 0xFF) / 255.0f,
+                    ((pkt.transition.color >> 16) & 0xFF) / 255.0f,
+                    ((pkt.transition.color >> 24) & 0xFF) / 255.0f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-            // Batch contiguous commands; split only when switching Blit textures
-            uint32_t cursor = L.cmd_offset;
-            uint32_t end    = L.cmd_offset + L.cmd_count;
-            while (cursor < end) {
-                const DrawCmd& first = pkt.commands[cursor];
-                bool is_blit = (first.type == static_cast<uint32_t>(PrimType::Blit));
-                uint32_t run = 1;
+        std::swap(scene_fbo_, ping_fbo_);
+        std::swap(scene_tex_, ping_tex_);
+    }
 
-                if (is_blit) {
-                    while (cursor + run < end &&
-                           pkt.commands[cursor + run].type == static_cast<uint32_t>(PrimType::Blit) &&
-                           pkt.commands[cursor + run].asset_id == first.asset_id) {
-                        ++run;
-                    }
-                    uint32_t aid = first.asset_id;
-                    uint32_t tex = (aid < MAX_ASSETS && asset_textures_[aid]) ? asset_textures_[aid] : fallback_tex_;
-                    glActiveTexture(GL_TEXTURE3);
-                    glBindTexture(GL_TEXTURE_2D, tex);
-                } else {
-                    while (cursor + run < end &&
-                           pkt.commands[cursor + run].type != static_cast<uint32_t>(PrimType::Blit)) {
-                        ++run;
-                    }
-                }
-
-                glUniform1i(base_loc, static_cast<int>(cursor));
-                glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, run);
-                cursor += run;
-            }
-
-            glDisable(GL_BLEND);
-        }
+    if (pkt.has_caption_layer) {
+        draw_layer_cmds(pkt, pkt.caption_layer, pkt.camera.xform);
 
         glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
         glUseProgram(blend_prog_);
@@ -827,28 +946,8 @@ void OpenGLRenderer::render(const FramePacket& pkt) {
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, layer_tex_);
         glUniform1i(glGetUniformLocation(blend_prog_, "uDst"), 0);
         glUniform1i(glGetUniformLocation(blend_prog_, "uSrc"), 1);
-        glUniform1i(glGetUniformLocation(blend_prog_, "uBlendMode"), static_cast<int>(L.blend));
-        glUniform1f(glGetUniformLocation(blend_prog_, "uOpacity"), L.opacity);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-        std::swap(scene_fbo_, ping_fbo_);
-        std::swap(scene_tex_, ping_tex_);
-    }
-
-    for (uint32_t i = 0; i < pkt.post_count; ++i) {
-        const PostPass& P = pkt.post_passes[i];
-        glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
-        glUseProgram(post_prog_);
-        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, scene_tex_);
-        glUniform1i(glGetUniformLocation(post_prog_, "uTex"), 0);
-        glUniform2f(glGetUniformLocation(post_prog_, "uResolution"), float(width_), float(height_));
-        glUniform1i(glGetUniformLocation(post_prog_, "uOp"), static_cast<int>(P.op));
-        glUniform4f(glGetUniformLocation(post_prog_, "uColor"),
-                    ((P.color >>  0) & 0xFF) / 255.0f,
-                    ((P.color >>  8) & 0xFF) / 255.0f,
-                    ((P.color >> 16) & 0xFF) / 255.0f,
-                    ((P.color >> 24) & 0xFF) / 255.0f);
-        glUniform4fv(glGetUniformLocation(post_prog_, "uParams"), 1, P.params);
+        glUniform1i(glGetUniformLocation(blend_prog_, "uBlendMode"), static_cast<int>(pkt.caption_layer.blend));
+        glUniform1f(glGetUniformLocation(blend_prog_, "uOpacity"), pkt.caption_layer.opacity);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
         std::swap(scene_fbo_, ping_fbo_);

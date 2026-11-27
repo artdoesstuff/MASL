@@ -160,97 +160,78 @@ void emit_string_glyphs(const std::string& text,
     }
 }
 
-} // namespace
-
-bool VirtualMachine::eval(const CompiledProgram& prog,
-                          float time_sec,
-                          FrameArena& arena,
-                          FramePacket& out_packet,
-                          std::string& out_error) {
-    arena.reset();
-    std::memset(&out_packet, 0, sizeof(FramePacket));
-
-    out_packet.width       = prog.width;
-    out_packet.height      = prog.height;
-    out_packet.time_sec    = std::max(0.0f, time_sec);
-    out_packet.frame_index = static_cast<uint32_t>(std::floor(out_packet.time_sec * prog.fps));
-    out_packet.camera.zoom = 1.0f;
+bool eval_shot_slice(const CompiledProgram& prog,
+                     const ShotDef& shot,
+                     float global_time,
+                     uint32_t frame_index,
+                     DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds,
+                     PathSeg* segs, uint32_t& seg_count, uint32_t max_segs,
+                     LayerSlice* layers, uint32_t& layer_count, uint32_t max_layers,
+                     PostPass* posts, uint32_t& post_count, uint32_t max_posts,
+                     ShotSlice& out_slice,
+                     const std::string*& out_caption,
+                     std::string& out_error) {
+    std::memset(&out_slice, 0, sizeof(ShotSlice));
+    out_slice.camera.zoom = 1.0f;
     Mat2D id = Mat2D::identity();
-    std::memcpy(out_packet.camera.xform, id.m, sizeof(id.m));
+    std::memcpy(out_slice.camera.xform, id.m, sizeof(id.m));
+    out_slice.layer_offset = layer_count;
+    out_slice.post_offset  = post_count;
 
-    if (prog.shots.empty()) {
-        return true;
-    }
+    const float shot_time = std::clamp(global_time - shot.start_sec, 0.0f, shot.duration_sec);
+    const float shot_dur  = shot.duration_sec;
 
-    const ShotDef* active_shot = &prog.shots.back();
-    for (const auto& s : prog.shots) {
-        if (out_packet.time_sec >= s.start_sec &&
-            out_packet.time_sec < (s.start_sec + s.duration_sec)) {
-            active_shot = &s;
-            break;
-        }
-    }
+    bool        in_layer = false;
+    PathBuilder pb{};
 
-    const float shot_time = std::clamp(out_packet.time_sec - active_shot->start_sec,
-                                       0.0f, active_shot->duration_sec);
-    const float shot_dur  = active_shot->duration_sec;
-
-    constexpr uint32_t MAX_CMDS   = 16384;
-    constexpr uint32_t MAX_SEGS   = 16384;
-    constexpr uint32_t MAX_LAYERS = 64;
-    constexpr uint32_t MAX_POST   = 32;
-
-    DrawCmd*    cmds   = arena.alloc<DrawCmd>(MAX_CMDS);
-    PathSeg*    segs   = arena.alloc<PathSeg>(MAX_SEGS);
-    LayerSlice* layers = arena.alloc<LayerSlice>(MAX_LAYERS);
-    PostPass*   posts  = arena.alloc<PostPass>(MAX_POST);
-
-    if (!cmds || !segs || !layers || !posts) {
-        out_error = "FrameArena capacity exceeded";
-        return false;
-    }
-
-    uint32_t           cmd_count      = 0;
-    uint32_t           seg_count      = 0;
-    uint32_t           layer_count    = 0;
-    uint32_t           post_count     = 0;
-    bool               in_layer       = false;
-    const std::string* active_cap_str = nullptr;
-    PathBuilder        pb{};
-
-    float     stack[MAX_STACK];
+    float     stack[VirtualMachine::MAX_STACK];
     uint32_t  sp = 0;
 
-    float     locals[MAX_LOCALS] = {};
+    float     locals[VirtualMachine::MAX_LOCALS] = {};
     uint32_t  local_base = 0;
 
-    CallFrame call_stack[MAX_CALL_DEPTH];
+    CallFrame call_stack[VirtualMachine::MAX_CALL_DEPTH];
     uint32_t  csp = 0;
 
-    Mat2D     xform_stack[MAX_XFORM_DEPTH];
+    Mat2D     xform_stack[VirtualMachine::MAX_XFORM_DEPTH];
     uint32_t  xsp = 0;
     xform_stack[0] = Mat2D::identity();
 
     const uint8_t* code      = prog.code.data();
     const size_t   code_size = prog.code.size();
-    uint32_t       ip        = active_shot->code_offset;
-    uint32_t       fuel      = MAX_INSTRUCTIONS;
+    uint32_t       ip        = shot.code_offset;
+    uint32_t       fuel      = VirtualMachine::MAX_INSTRUCTIONS;
 
     auto push = [&](float v) -> bool {
-        if (sp >= MAX_STACK) { out_error = "VM stack overflow"; return false; }
+        if (sp >= VirtualMachine::MAX_STACK) { out_error = "VM stack overflow"; return false; }
         stack[sp++] = v;
         return true;
     };
     auto pop = [&]() -> float {
         return sp > 0 ? stack[--sp] : 0.0f;
     };
-    auto read_u8  = [&]() -> uint8_t  { return code[ip++]; };
+    auto read_u8 = [&]() -> uint8_t { return code[ip++]; };
     auto read_u16 = [&]() -> uint16_t {
         uint16_t v = uint16_t(code[ip]) | (uint16_t(code[ip + 1]) << 8);
         ip += 2;
         return v;
     };
     auto read_i16 = [&]() -> int16_t { return static_cast<int16_t>(read_u16()); };
+
+    auto ensure_layer = [&]() -> bool {
+        if (in_layer) return true;
+        if (layer_count >= max_layers) { out_error = "Max layers exceeded"; return false; }
+        LayerSlice& L = layers[layer_count];
+        L.name_hash   = fnv1a_hash("__default");
+        L.blend       = BlendMode::Normal;
+        L.opacity     = 1.0f;
+        L.cmd_offset  = cmd_count;
+        L.cmd_count   = 0;
+        L.clear_color = 0;
+        L.has_clear   = false;
+        in_layer      = true;
+        return true;
+    };
 
     while (ip < code_size) {
         if (--fuel == 0) {
@@ -280,8 +261,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 locals[local_base + slot] = pop();
                 break;
             }
-            case OpCode::LOAD_TIME:      if (!push(out_packet.time_sec)) return false; break;
-            case OpCode::LOAD_FRAME:     if (!push(float(out_packet.frame_index))) return false; break;
+            case OpCode::LOAD_TIME:      if (!push(global_time)) return false; break;
+            case OpCode::LOAD_FRAME:     if (!push(float(frame_index))) return false; break;
             case OpCode::LOAD_SHOT_TIME: if (!push(shot_time)) return false; break;
             case OpCode::LOAD_SHOT_DUR:  if (!push(shot_dur)) return false; break;
 
@@ -337,13 +318,13 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             case OpCode::CALL_RIG: {
                 uint16_t rig_idx   = read_u16();
                 uint8_t  arg_count = read_u8();
-                if (csp >= MAX_CALL_DEPTH || xsp + 1 >= MAX_XFORM_DEPTH) {
+                if (csp >= VirtualMachine::MAX_CALL_DEPTH || xsp + 1 >= VirtualMachine::MAX_XFORM_DEPTH) {
                     out_error = "Rig call depth exceeded";
                     return false;
                 }
                 const auto& rig = prog.rigs[rig_idx];
-                uint32_t next_base = local_base + 16;
-                if (next_base + rig.local_count >= MAX_LOCALS) {
+                uint32_t next_base = local_base + 32;
+                if (next_base + rig.local_count >= VirtualMachine::MAX_LOCALS) {
                     out_error = "VM local variable overflow";
                     return false;
                 }
@@ -379,8 +360,41 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 break;
             }
 
+            case OpCode::KEYFRAME_EVAL: {
+                uint8_t count = read_u8();
+                EaseType seg_eases[32]{};
+                for (uint8_t i = 0; i + 1 < count; ++i) {
+                    seg_eases[i] = static_cast<EaseType>(read_u8());
+                }
+                float kf_t[32]{};
+                float kf_v[32]{};
+                for (int i = int(count) - 1; i >= 0; --i) {
+                    kf_v[i] = pop();
+                    kf_t[i] = pop();
+                }
+
+                float result = kf_v[0];
+                if (shot_time <= kf_t[0]) {
+                    result = kf_v[0];
+                } else if (shot_time >= kf_t[count - 1]) {
+                    result = kf_v[count - 1];
+                } else {
+                    for (uint8_t i = 0; i + 1 < count; ++i) {
+                        if (shot_time >= kf_t[i] && shot_time <= kf_t[i + 1]) {
+                            float span  = kf_t[i + 1] - kf_t[i];
+                            float raw_t = (span > 1e-6f) ? (shot_time - kf_t[i]) / span : 1.0f;
+                            float k     = eval_ease(seg_eases[i], raw_t);
+                            result      = kf_v[i] + (kf_v[i + 1] - kf_v[i]) * k;
+                            break;
+                        }
+                    }
+                }
+                if (!push(result)) return false;
+                break;
+            }
+
             case OpCode::PUSH_XFORM: {
-                if (xsp + 1 >= MAX_XFORM_DEPTH) { out_error = "Transform stack overflow"; return false; }
+                if (xsp + 1 >= VirtualMachine::MAX_XFORM_DEPTH) { out_error = "Transform stack overflow"; return false; }
                 xform_stack[xsp + 1] = xform_stack[xsp];
                 ++xsp;
                 break;
@@ -413,13 +427,13 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 float pan_y = pop(), pan_x = pop(), zoom = pop();
                 float cx = prog.width * 0.5f;
                 float cy = prog.height * 0.5f;
-                out_packet.camera.zoom = zoom;
-                out_packet.camera.xform[0] = zoom;
-                out_packet.camera.xform[1] = 0.0f;
-                out_packet.camera.xform[2] = 0.0f;
-                out_packet.camera.xform[3] = zoom;
-                out_packet.camera.xform[4] = cx - (cx + pan_x) * zoom;
-                out_packet.camera.xform[5] = cy - (cy + pan_y) * zoom;
+                out_slice.camera.zoom     = zoom;
+                out_slice.camera.xform[0] = zoom;
+                out_slice.camera.xform[1] = 0.0f;
+                out_slice.camera.xform[2] = 0.0f;
+                out_slice.camera.xform[3] = zoom;
+                out_slice.camera.xform[4] = cx - (cx + pan_x) * zoom;
+                out_slice.camera.xform[5] = cy - (cy + pan_y) * zoom;
                 break;
             }
 
@@ -427,7 +441,12 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 uint16_t str_idx = read_u16();
                 auto     blend   = static_cast<BlendMode>(read_u8());
                 float    opacity = pop();
-                if (layer_count >= MAX_LAYERS) { out_error = "Max layers exceeded"; return false; }
+                if (in_layer) {
+                    layers[layer_count].cmd_count = cmd_count - layers[layer_count].cmd_offset;
+                    ++layer_count;
+                    in_layer = false;
+                }
+                if (layer_count >= max_layers) { out_error = "Max layers exceeded"; return false; }
                 LayerSlice& L = layers[layer_count];
                 L.name_hash   = fnv1a_hash(prog.str_pool[str_idx]);
                 L.blend       = blend;
@@ -449,10 +468,9 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             }
             case OpCode::CLEAR_LAYER: {
                 uint32_t rgba = f32_to_u32_bits(pop());
-                if (in_layer) {
-                    layers[layer_count].clear_color = rgba;
-                    layers[layer_count].has_clear   = true;
-                }
+                if (!ensure_layer()) return false;
+                layers[layer_count].clear_color = rgba;
+                layers[layer_count].has_clear   = true;
                 break;
             }
 
@@ -465,7 +483,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 float    w        = pop();
                 float    y        = pop();
                 float    x        = pop();
-                if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
                 c.type         = static_cast<uint32_t>(PrimType::Rect);
@@ -489,7 +508,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 float    w        = pop();
                 float    y        = pop();
                 float    x        = pop();
-                if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
                 c.type         = static_cast<uint32_t>(PrimType::RoundedRect);
@@ -511,7 +531,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 float    r        = pop();
                 float    cy       = pop();
                 float    cx       = pop();
-                if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
                 c.type         = static_cast<uint32_t>(PrimType::Circle);
@@ -533,7 +554,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 float    x1    = pop();
                 float    y0    = pop();
                 float    x0    = pop();
-                if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
                 c.type         = static_cast<uint32_t>(PrimType::Line);
@@ -554,9 +576,10 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 float    size    = pop();
                 float    y       = pop();
                 float    x       = pop();
+                if (!ensure_layer()) return false;
                 emit_string_glyphs(prog.str_pool[str_idx], x, y, size, align,
                                    color, flags, xform_stack[xsp].m,
-                                   cmds, cmd_count, MAX_CMDS);
+                                   cmds, cmd_count, max_cmds);
                 break;
             }
 
@@ -572,7 +595,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 float    y        = pop();
                 float    x        = pop();
                 uint32_t asset_id = static_cast<uint32_t>(pop());
-                if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
                 c.type       = static_cast<uint32_t>(PrimType::Blit);
@@ -612,7 +636,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                         pb.has_point   = true;
                         pb.include_pt(x, y);
                     } else {
-                        pb.add_line(segs, seg_count, MAX_SEGS, x, y);
+                        pb.add_line(segs, seg_count, max_segs, x, y);
                     }
                 }
                 break;
@@ -621,7 +645,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             case OpCode::PATH_QUAD_TO: {
                 float y = pop(), x = pop(), cy = pop(), cx = pop();
                 if (pb.active && pb.has_point) {
-                    pb.add_quad(segs, seg_count, MAX_SEGS, cx, cy, x, y);
+                    pb.add_quad(segs, seg_count, max_segs, cx, cy, x, y);
                 }
                 break;
             }
@@ -629,7 +653,6 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             case OpCode::PATH_CUBIC_TO: {
                 float y = pop(), x = pop(), c2y = pop(), c2x = pop(), c1y = pop(), c1x = pop();
                 if (pb.active && pb.has_point) {
-                    // Midpoint quadratic spline approximation (2 quadratic Beziers per cubic)
                     float p0x = pb.cur_x, p0y = pb.cur_y;
                     float q1x = p0x + 0.75f * (c1x - p0x);
                     float q1y = p0y + 0.75f * (c1y - p0y);
@@ -637,8 +660,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                     float q2y = y   + 0.75f * (c2y - y);
                     float mx  = 0.5f * (q1x + q2x);
                     float my  = 0.5f * (q1y + q2y);
-                    pb.add_quad(segs, seg_count, MAX_SEGS, q1x, q1y, mx, my);
-                    pb.add_quad(segs, seg_count, MAX_SEGS, q2x, q2y, x, y);
+                    pb.add_quad(segs, seg_count, max_segs, q1x, q1y, mx, my);
+                    pb.add_quad(segs, seg_count, max_segs, q2x, q2y, x, y);
                 }
                 break;
             }
@@ -647,7 +670,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 if (pb.active && pb.has_point) {
                     if (std::fabs(pb.cur_x - pb.sub_start_x) > 1e-4f ||
                         std::fabs(pb.cur_y - pb.sub_start_y) > 1e-4f) {
-                        pb.add_line(segs, seg_count, MAX_SEGS, pb.sub_start_x, pb.sub_start_y);
+                        pb.add_line(segs, seg_count, max_segs, pb.sub_start_x, pb.sub_start_y);
                     }
                 }
                 break;
@@ -661,7 +684,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
 
                 uint32_t count = seg_count - pb.seg_offset;
                 if (pb.active && count > 0) {
-                    if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                    if (!ensure_layer()) return false;
+                    if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                     DrawCmd& c = cmds[cmd_count++];
                     std::memset(&c, 0, sizeof(DrawCmd));
                     c.type         = static_cast<uint32_t>(PrimType::Path);
@@ -686,7 +710,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 auto ptype = static_cast<PostOpType>(read_u8());
                 float p3 = pop(), p2 = pop(), p1 = pop(), p0 = pop();
                 uint32_t col = f32_to_u32_bits(pop());
-                if (post_count >= MAX_POST) { out_error = "Max PostPasses exceeded"; return false; }
+                if (post_count >= max_posts) { out_error = "Max PostPasses exceeded"; return false; }
                 PostPass& p = posts[post_count++];
                 std::memset(&p, 0, sizeof(PostPass));
                 p.op        = ptype;
@@ -699,8 +723,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                 uint16_t str_idx = read_u16();
                 float t1 = pop(), t0 = pop();
                 if (shot_time >= t0 && shot_time <= t1) {
-                    active_cap_str            = &prog.str_pool[str_idx];
-                    out_packet.active_caption = active_cap_str->c_str();
+                    out_caption = &prog.str_pool[str_idx];
                 }
                 break;
             }
@@ -712,8 +735,124 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         }
     }
 
-    if (active_cap_str && !active_cap_str->empty() && layer_count < MAX_LAYERS && cmd_count + 2 < MAX_CMDS) {
-        LayerSlice& capL = layers[layer_count++];
+    if (in_layer) {
+        layers[layer_count].cmd_count = cmd_count - layers[layer_count].cmd_offset;
+        ++layer_count;
+    }
+
+    out_slice.layer_count = layer_count - out_slice.layer_offset;
+    out_slice.post_count  = post_count - out_slice.post_offset;
+    return true;
+}
+
+} // namespace
+
+bool VirtualMachine::eval(const CompiledProgram& prog,
+                          float time_sec,
+                          FrameArena& arena,
+                          FramePacket& out_packet,
+                          std::string& out_error) {
+    arena.reset();
+    std::memset(&out_packet, 0, sizeof(FramePacket));
+
+    out_packet.width       = prog.width;
+    out_packet.height      = prog.height;
+    out_packet.time_sec    = std::max(0.0f, time_sec);
+    out_packet.frame_index = static_cast<uint32_t>(std::floor(out_packet.time_sec * prog.fps));
+    out_packet.camera.zoom = 1.0f;
+    Mat2D id = Mat2D::identity();
+    std::memcpy(out_packet.camera.xform, id.m, sizeof(id.m));
+
+    if (prog.shots.empty()) {
+        return true;
+    }
+
+    size_t shot_idx = prog.shots.size() - 1;
+    for (size_t i = 0; i < prog.shots.size(); ++i) {
+        const auto& s = prog.shots[i];
+        if (out_packet.time_sec >= s.start_sec &&
+            out_packet.time_sec < (s.start_sec + s.duration_sec)) {
+            shot_idx = i;
+            break;
+        }
+    }
+
+    constexpr uint32_t MAX_CMDS   = 16384;
+    constexpr uint32_t MAX_SEGS   = 16384;
+    constexpr uint32_t MAX_LAYERS = 128;
+    constexpr uint32_t MAX_POST   = 64;
+
+    DrawCmd*    cmds   = arena.alloc<DrawCmd>(MAX_CMDS);
+    PathSeg*    segs   = arena.alloc<PathSeg>(MAX_SEGS);
+    LayerSlice* layers = arena.alloc<LayerSlice>(MAX_LAYERS);
+    PostPass*   posts  = arena.alloc<PostPass>(MAX_POST);
+
+    if (!cmds || !segs || !layers || !posts) {
+        out_error = "FrameArena capacity exceeded";
+        return false;
+    }
+
+    uint32_t           cmd_count      = 0;
+    uint32_t           seg_count      = 0;
+    uint32_t           layer_count    = 0;
+    uint32_t           post_count     = 0;
+    const std::string* active_cap_str = nullptr;
+
+    const ShotDef& shot_a     = prog.shots[shot_idx];
+    const float    shot_a_end = shot_a.start_sec + shot_a.duration_sec;
+
+    if (!eval_shot_slice(prog, shot_a, out_packet.time_sec, out_packet.frame_index,
+                         cmds, cmd_count, MAX_CMDS,
+                         segs, seg_count, MAX_SEGS,
+                         layers, layer_count, MAX_LAYERS,
+                         posts, post_count, MAX_POST,
+                         out_packet.shots[0], active_cap_str, out_error)) {
+        return false;
+    }
+
+    out_packet.shot_count = 1;
+    out_packet.camera     = out_packet.shots[0].camera;
+
+    // Check if we are inside an outgoing transition window into shot_idx + 1
+    if (shot_idx + 1 < prog.shots.size() &&
+        shot_a.transition.mode != TransitionMode::None &&
+        shot_a.transition.duration_sec > 0.0f) {
+        const float trans_dur   = shot_a.transition.duration_sec;
+        const float trans_start = shot_a_end - trans_dur;
+        if (out_packet.time_sec >= trans_start && out_packet.time_sec <= shot_a_end) {
+            const ShotDef&     shot_b = prog.shots[shot_idx + 1];
+            const std::string* cap_b  = nullptr;
+
+            float shot_b_eval_time = shot_b.start_sec + (out_packet.time_sec - trans_start);
+            if (!eval_shot_slice(prog, shot_b, shot_b_eval_time, out_packet.frame_index,
+                                 cmds, cmd_count, MAX_CMDS,
+                                 segs, seg_count, MAX_SEGS,
+                                 layers, layer_count, MAX_LAYERS,
+                                 posts, post_count, MAX_POST,
+                                 out_packet.shots[1], cap_b, out_error)) {
+                return false;
+            }
+
+            float raw_p   = std::clamp((out_packet.time_sec - trans_start) / trans_dur, 0.0f, 1.0f);
+            float eased_p = eval_ease(shot_a.transition.ease, raw_p);
+
+            out_packet.shot_count           = 2;
+            out_packet.transition.type      = static_cast<TransitionType>(shot_a.transition.mode);
+            out_packet.transition.progress  = eased_p;
+            out_packet.transition.angle_rad = shot_a.transition.angle_deg * (PI / 180.0f);
+            out_packet.transition.feather   = std::max(0.001f, shot_a.transition.feather);
+            out_packet.transition.color     = shot_a.transition.color;
+            if (eased_p >= 0.5f && cap_b) {
+                active_cap_str = cap_b;
+            }
+        }
+    }
+
+    if (active_cap_str && !active_cap_str->empty() && cmd_count + 2 < MAX_CMDS) {
+        out_packet.active_caption    = active_cap_str->c_str();
+        out_packet.has_caption_layer = true;
+
+        LayerSlice& capL = out_packet.caption_layer;
         std::memset(&capL, 0, sizeof(LayerSlice));
         capL.name_hash  = fnv1a_hash("__caption_overlay");
         capL.blend      = BlendMode::Normal;

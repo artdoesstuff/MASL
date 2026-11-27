@@ -34,6 +34,7 @@ enum class OpCode : uint8_t {
 
     // Animation & Transforms
     TWEEN,           // [u8 ease_id] -> pops (start, end, t0, t1), pushes eased val
+    KEYFRAME_EVAL,   // [u8 count, u8 ease_1 .. u8 ease_{n-1}] -> pops N*(t_i, v_i), pushes f32
     PUSH_XFORM,      // []
     POP_XFORM,       // []
     TRANSLATE,       // [] -> pops (x, y)
@@ -77,6 +78,23 @@ enum class EaseType : uint8_t {
     QuintIn, QuintOut, QuintInOut
 };
 
+enum class TransitionMode : uint8_t {
+    None = 0,
+    Crossfade,
+    DipToColor,
+    Wipe,
+    Slide
+};
+
+struct TransitionSpec {
+    TransitionMode mode         = TransitionMode::None;
+    float          duration_sec = 0.0f;
+    float          angle_deg    = 0.0f;
+    float          feather      = 0.03f;
+    uint32_t       color        = 0xFF000000u;
+    EaseType       ease         = EaseType::SineInOut;
+};
+
 struct RigDef {
     std::string name;
     uint32_t    code_offset;
@@ -85,17 +103,18 @@ struct RigDef {
 };
 
 struct ShotDef {
-    std::string name;
-    float       start_sec;
-    float       duration_sec;
-    uint32_t    code_offset;
-    uint8_t     local_count;
+    std::string    name;
+    float          start_sec;
+    float          duration_sec;
+    uint32_t       code_offset;
+    uint8_t        local_count;
+    TransitionSpec transition;
 };
 
 struct AssetDef {
     std::string name;
     uint32_t    slot_id;
-    std::string file_path; // Empty if supplied directly by host via masl_gl_upload_image_rgba
+    std::string file_path;
 };
 
 struct CompiledProgram {
