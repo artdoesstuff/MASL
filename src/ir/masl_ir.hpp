@@ -1,0 +1,164 @@
+#pragma once
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+
+namespace masl {
+
+class FrameArena {
+public:
+    FrameArena(uint8_t* buffer, size_t capacity)
+        : base_(buffer), capacity_(capacity), offset_(0) {}
+
+    void reset() noexcept { offset_ = 0; }
+
+    template <typename T>
+    T* alloc(size_t count = 1) noexcept {
+        static_assert(std::is_trivially_destructible_v<T>,
+                      "Arena types must be trivially destructible");
+        const size_t align = alignof(T);
+        const size_t aligned = (offset_ + (align - 1)) & ~(align - 1);
+        const size_t bytes = sizeof(T) * count;
+
+        if (aligned + bytes > capacity_) {
+            return nullptr;
+        }
+        offset_ = aligned + bytes;
+        return reinterpret_cast<T*>(base_ + aligned);
+    }
+
+    size_t bytes_used() const noexcept { return offset_; }
+
+private:
+    uint8_t* base_;
+    size_t   capacity_;
+    size_t   offset_;
+};
+
+enum class PrimType : uint32_t {
+    Rect        = 1,
+    RoundedRect = 2,
+    Circle      = 3,
+    Line        = 4,
+    Glyph       = 5,
+    Blit        = 6,
+    Path        = 7  // Closed/open polygon & quadratic Bezier path
+};
+
+enum PrimFlags : uint32_t {
+    PRIM_NONE         = 0,
+    PRIM_HAS_FILL     = 1 << 0,
+    PRIM_HAS_STROKE   = 1 << 1,
+    PRIM_SCREEN_SPACE = 1 << 2
+};
+
+constexpr uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noexcept {
+    return (uint32_t(a) << 24) | (uint32_t(b) << 16) | (uint32_t(g) << 8) | uint32_t(r);
+}
+
+struct alignas(16) DrawCmd {
+    uint32_t type;         // PrimType
+    uint32_t flags;        // PrimFlags bitmask
+    uint32_t fill_color;   // Packed RGBA8 (or tint for Blit)
+    uint32_t stroke_color; // Packed RGBA8
+
+    float    xform[6];     // Resolved 2x3 affine world transform: [a, b, c, d, tx, ty]
+    uint32_t asset_id;     // Texture asset slot (for Blit)
+    float    feather;      // Anti-aliasing width in px
+
+    // Geometry:
+    //   Rect/RoundedRect/Glyph/Blit: [x, y, w, h]
+    //   Circle: [cx, cy, r, r]
+    //   Line: [x0, y0, x1, y1]
+    //   Path: [bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y]
+    float    geom[4];
+
+    // Parameters:
+    //   Rect/RoundedRect/Circle/Line: [corner_radius, stroke_width, 0, 0]
+    //   Glyph/Blit: [u0, v0, u1, v1]
+    //   Path: [float(seg_offset), stroke_width, float(seg_count), 0]
+    float    params[4];
+};
+
+static_assert(sizeof(DrawCmd) == 80, "DrawCmd must remain 80 bytes");
+static_assert(std::is_trivially_copyable_v<DrawCmd>, "DrawCmd must be POD");
+
+// 32-byte (2 x vec4) path segment for GPU texture buffer evaluation
+struct alignas(16) PathSeg {
+    float p0x, p0y; // Start point
+    float p1x, p1y; // Quadratic Bezier control point (unused when is_quad == 0)
+    float p2x, p2y; // End point
+    float is_quad;  // 0.0 = line segment (p0 -> p2), 1.0 = quadratic Bezier (p0, p1, p2)
+    float pad;
+};
+
+static_assert(sizeof(PathSeg) == 32, "PathSeg must remain 32 bytes");
+static_assert(std::is_trivially_copyable_v<PathSeg>, "PathSeg must be POD");
+
+enum class BlendMode : uint32_t {
+    Normal   = 0,
+    Multiply = 1,
+    Screen   = 2,
+    Overlay  = 3,
+    Mask     = 4,
+    Cutout   = 5
+};
+
+struct LayerSlice {
+    uint32_t  name_hash;
+    BlendMode blend;
+    float     opacity;
+    uint32_t  cmd_offset;
+    uint32_t  cmd_count;
+    uint32_t  clear_color;
+    bool      has_clear;
+};
+
+enum class PostOpType : uint32_t {
+    Grain          = 1,
+    Posterize      = 2,
+    Threshold      = 3,
+    ChromaticShift = 4,
+    BoxBlur        = 5,
+    Letterbox      = 6
+};
+
+struct alignas(16) PostPass {
+    PostOpType op;
+    uint32_t   color;
+    uint32_t   pad0;
+    uint32_t   pad1;
+    float      params[4];
+};
+
+struct CameraState {
+    float xform[6];
+    float zoom;
+};
+
+struct FramePacket {
+    uint32_t          width;
+    uint32_t          height;
+    uint32_t          frame_index;
+    float             time_sec;
+    CameraState       camera;
+
+    const DrawCmd*    commands;
+    uint32_t          command_count;
+
+    const PathSeg*    path_segments;
+    uint32_t          path_seg_count;
+
+    const LayerSlice* layers;
+    uint32_t          layer_count;
+
+    const PostPass*   post_passes;
+    uint32_t          post_count;
+
+    const char*       active_caption;
+};
+
+} // namespace masl

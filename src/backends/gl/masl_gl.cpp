@@ -1,0 +1,889 @@
+#include "masl_gl.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(__APPLE__)
+  #define GL_SILENCE_DEPRECATION
+  #include <OpenGL/gl3.h>
+#elif defined(__linux__)
+  #define GL_GLEXT_PROTOTYPES
+  #include <GL/gl.h>
+  #include <GL/glext.h>
+#elif defined(_WIN32)
+  #define WIN32_LEAN_AND_MEAN
+  #include <windows.h>
+  #include <GL/gl.h>
+  #include <cstddef>
+
+  typedef char GLchar;
+  typedef ptrdiff_t GLsizeiptr;
+
+  #define GL_ARRAY_BUFFER 0x8892
+  #define GL_TEXTURE_BUFFER 0x8C2A
+  #define GL_STREAM_DRAW 0x88E0
+  #define GL_RGBA32F 0x8814
+  #define GL_R8 0x8229
+  #define GL_RED 0x1903
+  #define GL_FRAGMENT_SHADER 0x8B30
+  #define GL_VERTEX_SHADER 0x8B31
+  #define GL_FRAMEBUFFER 0x8D40
+  #define GL_COLOR_ATTACHMENT0 0x8CE0
+  #define GL_CLAMP_TO_EDGE 0x812F
+  #define GL_TEXTURE0 0x84C0
+  #define GL_TEXTURE1 0x84C1
+  #define GL_TEXTURE2 0x84C2
+  #define GL_TEXTURE3 0x84C3
+
+  #define MASL_GL_FUNCS(X) \
+    X(void, glGenVertexArrays, (GLsizei n, GLuint* arrays)) \
+    X(void, glDeleteVertexArrays, (GLsizei n, const GLuint* arrays)) \
+    X(void, glBindVertexArray, (GLuint array)) \
+    X(void, glGenBuffers, (GLsizei n, GLuint* buffers)) \
+    X(void, glDeleteBuffers, (GLsizei n, const GLuint* buffers)) \
+    X(void, glBindBuffer, (GLenum target, GLuint buffer)) \
+    X(void, glBufferData, (GLenum target, GLsizeiptr size, const void* data, GLenum usage)) \
+    X(void, glTexBuffer, (GLenum target, GLenum internalformat, GLuint buffer)) \
+    X(GLuint, glCreateShader, (GLenum type)) \
+    X(void, glShaderSource, (GLuint shader, GLsizei count, const GLchar* const* str, const GLint* len)) \
+    X(void, glCompileShader, (GLuint shader)) \
+    X(void, glDeleteShader, (GLuint shader)) \
+    X(GLuint, glCreateProgram, (void)) \
+    X(void, glAttachShader, (GLuint program, GLuint shader)) \
+    X(void, glLinkProgram, (GLuint program)) \
+    X(void, glUseProgram, (GLuint program)) \
+    X(void, glDeleteProgram, (GLuint program)) \
+    X(GLint, glGetUniformLocation, (GLuint program, const GLchar* name)) \
+    X(void, glUniform1i, (GLint loc, GLint v0)) \
+    X(void, glUniform1f, (GLint loc, GLfloat v0)) \
+    X(void, glUniform2f, (GLint loc, GLfloat v0, GLfloat v1)) \
+    X(void, glUniform4f, (GLint loc, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3)) \
+    X(void, glUniform4fv, (GLint loc, GLsizei count, const GLfloat* value)) \
+    X(void, glGenFramebuffers, (GLsizei n, GLuint* framebuffers)) \
+    X(void, glDeleteFramebuffers, (GLsizei n, const GLuint* framebuffers)) \
+    X(void, glBindFramebuffer, (GLenum target, GLuint framebuffer)) \
+    X(void, glFramebufferTexture2D, (GLenum target, GLenum att, GLenum textarget, GLuint tex, GLint level)) \
+    X(void, glActiveTexture, (GLenum texture)) \
+    X(void, glBlendFuncSeparate, (GLenum sRGB, GLenum dRGB, GLenum sA, GLenum dA)) \
+    X(void, glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei instancecount))
+
+  #define DECL_GL(ret, name, args) typedef ret (APIENTRY *PFN_##name) args; static PFN_##name name = nullptr;
+  MASL_GL_FUNCS(DECL_GL)
+  #undef DECL_GL
+
+  static void masl_load_win32_gl() {
+      if (glCreateProgram) return;
+      #define LOAD_GL(ret, name, args) name = reinterpret_cast<PFN_##name>(wglGetProcAddress(#name));
+      MASL_GL_FUNCS(LOAD_GL)
+      #undef LOAD_GL
+  }
+#endif
+
+namespace masl {
+
+namespace {
+
+constexpr uint8_t kFont8x8[95][8] = {
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, {0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00},
+    {0x6C,0x6C,0x24,0x00,0x00,0x00,0x00,0x00}, {0x6C,0xFE,0x6C,0x6C,0xFE,0x6C,0x00,0x00},
+    {0x18,0x7E,0xC0,0x7C,0x06,0xFC,0x18,0x00}, {0xC6,0xCC,0x18,0x30,0x66,0xC6,0x00,0x00},
+    {0x38,0x6C,0x38,0x76,0xDC,0xCC,0x76,0x00}, {0x18,0x18,0x30,0x00,0x00,0x00,0x00,0x00},
+    {0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00}, {0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00},
+    {0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00}, {0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00},
+    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x30}, {0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00},
+    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00}, {0x06,0x0C,0x18,0x30,0x60,0xC0,0x00,0x00},
+    {0x7C,0xC6,0xCE,0xD6,0xE6,0xC6,0x7C,0x00}, {0x18,0x38,0x18,0x18,0x18,0x18,0x7E,0x00},
+    {0x7C,0xC6,0x06,0x1C,0x70,0xC6,0xFE,0x00}, {0x7C,0xC6,0x06,0x3C,0x06,0xC6,0x7C,0x00},
+    {0x1C,0x3C,0x6C,0xCC,0xFE,0x0C,0x1E,0x00}, {0xFE,0xC0,0xFC,0x06,0x06,0xC6,0x7C,0x00},
+    {0x38,0x60,0xC0,0xFC,0xC6,0xC6,0x7C,0x00}, {0xFE,0xC6,0x0C,0x18,0x30,0x30,0x30,0x00},
+    {0x7C,0xC6,0xC6,0x7C,0xC6,0xC6,0x7C,0x00}, {0x7C,0xC6,0xC6,0x7E,0x06,0x0C,0x78,0x00},
+    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00}, {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x30},
+    {0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00}, {0x00,0x00,0x7E,0x00,0x7E,0x00,0x00,0x00},
+    {0x30,0x18,0x0C,0x06,0x0C,0x18,0x30,0x00}, {0x7C,0xC6,0x0C,0x18,0x18,0x00,0x18,0x00},
+    {0x7C,0xC6,0xDE,0xDE,0xDE,0xC0,0x78,0x00}, {0x38,0x6C,0xC6,0xC6,0xFE,0xC6,0xC6,0x00},
+    {0xFC,0x66,0x66,0x7C,0x66,0x66,0xFC,0x00}, {0x3C,0x66,0xC0,0xC0,0xC0,0x66,0x3C,0x00},
+    {0xF8,0x6C,0x66,0x66,0x66,0x6C,0xF8,0x00}, {0xFE,0x62,0x68,0x78,0x68,0x62,0xFE,0x00},
+    {0xFE,0x62,0x68,0x78,0x68,0x60,0xF0,0x00}, {0x3C,0x66,0xC0,0xC0,0xCE,0x66,0x3E,0x00},
+    {0xC6,0xC6,0xC6,0xFE,0xC6,0xC6,0xC6,0x00}, {0x3C,0x18,0x18,0x18,0x18,0x18,0x3C,0x00},
+    {0x1E,0x0C,0x0C,0x0C,0xCC,0xCC,0x78,0x00}, {0xE6,0x66,0x6C,0x78,0x6C,0x66,0xE6,0x00},
+    {0xF0,0x60,0x60,0x60,0x62,0x66,0xFE,0x00}, {0xC6,0xEE,0xFE,0xFE,0xD6,0xC6,0xC6,0x00},
+    {0xC6,0xE6,0xF6,0xDE,0xCE,0xC6,0xC6,0x00}, {0x7C,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00},
+    {0xFC,0x66,0x66,0x7C,0x60,0x60,0xF0,0x00}, {0x7C,0xC6,0xC6,0xC6,0xD6,0xDE,0x7C,0x06},
+    {0xFC,0x66,0x66,0x7C,0x6C,0x66,0xE6,0x00}, {0x7C,0xC6,0xE0,0x78,0x0E,0xC6,0x7C,0x00},
+    {0x7E,0x5A,0x18,0x18,0x18,0x18,0x3C,0x00}, {0xC6,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00},
+    {0xC6,0xC6,0xC6,0xC6,0xC6,0x6C,0x38,0x00}, {0xC6,0xC6,0xC6,0xD6,0xFE,0xEE,0xC6,0x00},
+    {0xC6,0x6C,0x38,0x38,0x38,0x6C,0xC6,0x00}, {0x66,0x66,0x66,0x3C,0x18,0x18,0x3C,0x00},
+    {0xFE,0xC6,0x8C,0x18,0x32,0x66,0xFE,0x00}, {0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00},
+    {0xC0,0x60,0x30,0x18,0x0C,0x06,0x00,0x00}, {0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00},
+    {0x10,0x38,0x6C,0xC6,0x00,0x00,0x00,0x00}, {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF},
+    {0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x78,0x0C,0x7C,0xCC,0x76,0x00},
+    {0xE0,0x60,0x7C,0x66,0x66,0x66,0xDC,0x00}, {0x00,0x00,0x7C,0xC6,0xC0,0xC6,0x7C,0x00},
+    {0x1C,0x0C,0x7C,0xCC,0xCC,0xCC,0x76,0x00}, {0x00,0x00,0x7C,0xC6,0xFE,0xC0,0x7C,0x00},
+    {0x38,0x6C,0x60,0xF0,0x60,0x60,0xF0,0x00}, {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0xF8},
+    {0xE0,0x60,0x6C,0x76,0x66,0x66,0xE6,0x00}, {0x18,0x00,0x38,0x18,0x18,0x18,0x3C,0x00},
+    {0x06,0x00,0x0E,0x06,0x06,0x66,0x66,0x3C}, {0xE0,0x60,0x66,0x6C,0x78,0x6C,0xE6,0x00},
+    {0x38,0x18,0x18,0x18,0x18,0x18,0x3C,0x00}, {0x00,0x00,0xEC,0xFE,0xD6,0xC6,0xC6,0x00},
+    {0x00,0x00,0xDC,0x66,0x66,0x66,0x66,0x00}, {0x00,0x00,0x7C,0xC6,0xC6,0xC6,0x7C,0x00},
+    {0x00,0x00,0xDC,0x66,0x66,0x7C,0x60,0xF0}, {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0x1E},
+    {0x00,0x00,0xDC,0x76,0x60,0x60,0xF0,0x00}, {0x00,0x00,0x7C,0xC0,0x7C,0x06,0xFC,0x00},
+    {0x30,0x30,0x7C,0x30,0x30,0x34,0x18,0x00}, {0x00,0x00,0xCC,0xCC,0xCC,0xCC,0x76,0x00},
+    {0x00,0x00,0xC6,0xC6,0xC6,0x6C,0x38,0x00}, {0x00,0x00,0xC6,0xC6,0xD6,0xFE,0x6C,0x00},
+    {0x00,0x00,0xC6,0x6C,0x38,0x6C,0xC6,0x00}, {0x00,0x00,0xC6,0xC6,0xC6,0x7E,0x06,0xFC},
+    {0x00,0x00,0xFE,0x8C,0x18,0x32,0xFE,0x00}, {0x0E,0x18,0x18,0x70,0x18,0x18,0x0E,0x00},
+    {0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x00}, {0x70,0x18,0x18,0x0E,0x18,0x18,0x70,0x00},
+    {0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00}
+};
+
+const char* kFullScreenVS = R"GLSL(
+#version 330 core
+out vec2 vUV;
+void main() {
+    vec2 pos = vec2((gl_VertexID & 1) * 2.0 - 1.0,
+                    (gl_VertexID & 2)       - 1.0);
+    vUV = pos * 0.5 + 0.5;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+)GLSL";
+
+const char* kSdfPrimVS = R"GLSL(
+#version 330 core
+uniform samplerBuffer uCommands;
+uniform int           uBaseInstance;
+uniform vec2          uResolution;
+uniform vec4          uCamRow0;
+uniform vec4          uCamRow1;
+
+flat out uint  vType;
+flat out uint  vFlags;
+flat out vec4  vFillCol;
+flat out vec4  vStrokeCol;
+flat out vec4  vGeom;
+flat out vec4  vParams;
+out vec2       vLocalPos;
+out vec2       vUV;
+out float      vPixelScale;
+
+vec4 unpack_rgba8(uint c) {
+    return vec4(float((c >>  0u) & 255u),
+                float((c >>  8u) & 255u),
+                float((c >> 16u) & 255u),
+                float((c >> 24u) & 255u)) / 255.0;
+}
+
+vec2 apply_affine(vec4 r0, vec4 r1, vec2 p) {
+    return vec2(r0.x * p.x + r0.y * p.y + r0.z,
+                r1.x * p.x + r1.y * p.y + r1.z);
+}
+
+void main() {
+    int base = (gl_InstanceID + uBaseInstance) * 5;
+    vec4 t0 = texelFetch(uCommands, base + 0);
+    vec4 t1 = texelFetch(uCommands, base + 1);
+    vec4 t2 = texelFetch(uCommands, base + 2);
+    vec4 t3 = texelFetch(uCommands, base + 3);
+    vec4 t4 = texelFetch(uCommands, base + 4);
+
+    vType      = floatBitsToUint(t0.x);
+    vFlags     = floatBitsToUint(t0.y);
+    vFillCol   = unpack_rgba8(floatBitsToUint(t0.z));
+    vStrokeCol = unpack_rgba8(floatBitsToUint(t0.w));
+    vGeom      = t3;
+    vParams    = t4;
+
+    float pad = t4.y * 0.5 + 3.0;
+    vec2 bmin, bmax;
+    if (vType == 1u || vType == 2u) { // Rect / RoundedRect
+        bmin = t3.xy - vec2(pad);
+        bmax = t3.xy + t3.zw + vec2(pad);
+    } else if (vType == 3u) { // Circle
+        bmin = t3.xy - vec2(t3.z + pad);
+        bmax = t3.xy + vec2(t3.z + pad);
+    } else if (vType == 5u || vType == 6u) { // Glyph / Blit
+        bmin = t3.xy;
+        bmax = t3.xy + t3.zw;
+    } else if (vType == 7u) { // Custom Path (vGeom = [min_x, min_y, max_x, max_y])
+        bmin = t3.xy - vec2(pad);
+        bmax = t3.zw + vec2(pad);
+    } else { // Line
+        bmin = min(t3.xy, t3.zw) - vec2(pad);
+        bmax = max(t3.xy, t3.zw) + vec2(pad);
+    }
+
+    vec2 corner = vec2((gl_VertexID & 1) != 0 ? bmax.x : bmin.x,
+                       (gl_VertexID & 2) != 0 ? bmax.y : bmin.y);
+    vLocalPos = corner;
+    vUV = vec2((gl_VertexID & 1) != 0 ? t4.z : t4.x,
+               (gl_VertexID & 2) != 0 ? t4.w : t4.y);
+
+    vec4 rigR0 = vec4(t1.x, t1.z, t2.x, 0.0);
+    vec4 rigR1 = vec4(t1.y, t1.w, t2.y, 0.0);
+    vec2 world = apply_affine(rigR0, rigR1, corner);
+    vec2 screen = ((vFlags & 4u) != 0u) ? world : apply_affine(uCamRow0, uCamRow1, world);
+
+    float sx = length(vec2(rigR0.x, rigR1.x)) * (((vFlags & 4u) != 0u) ? 1.0 : uCamRow0.x);
+    vPixelScale = max(sx, 0.001);
+
+    vec2 ndc = vec2((screen.x / uResolution.x) * 2.0 - 1.0,
+                    1.0 - (screen.y / uResolution.y) * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+)GLSL";
+
+const char* kSdfPrimFS = R"GLSL(
+#version 330 core
+uniform sampler2D     uFontAtlas;
+uniform sampler2D     uBlitTex;
+uniform samplerBuffer uPathSegs;
+
+flat in uint  vType;
+flat in uint  vFlags;
+flat in vec4  vFillCol;
+flat in vec4  vStrokeCol;
+flat in vec4  vGeom;
+flat in vec4  vParams;
+in vec2       vLocalPos;
+in vec2       vUV;
+in float      vPixelScale;
+
+out vec4 oColor;
+
+float sd_rounded_box(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float sd_segment(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+// Analytical quadratic Bezier distance (Inigo Quilez)
+float sd_bezier(vec2 pos, vec2 A, vec2 B, vec2 C) {
+    vec2 a = B - A;
+    vec2 b = A - 2.0 * B + C;
+    vec2 c = a * 2.0;
+    vec2 d = A - pos;
+    float bb = dot(b, b);
+    if (bb < 1e-6) {
+        return sd_segment(pos, A, C);
+    }
+    float kk = 1.0 / bb;
+    float kx = kk * dot(a, b);
+    float ky = kk * (2.0 * dot(a, a) + dot(d, b)) / 3.0;
+    float kz = kk * dot(d, a);
+    float res = 0.0;
+    float p = ky - kx * kx;
+    float p3 = p * p * p;
+    float q = kx * (2.0 * kx * kx - 3.0 * ky) + kz;
+    float h = q * q + 4.0 * p3;
+    if (h >= 0.0) {
+        h = sqrt(h);
+        vec2 x = (vec2(h, -h) - q) / 2.0;
+        vec2 uv = sign(x) * pow(abs(x), vec2(1.0 / 3.0));
+        float t = clamp(uv.x + uv.y - kx, 0.0, 1.0);
+        vec2 qv = d + (c + b * t) * t;
+        res = dot(qv, qv);
+    } else {
+        float z = sqrt(-p);
+        float v = acos(clamp(q / (p * z * 2.0), -1.0, 1.0)) / 3.0;
+        float m = cos(v);
+        float n = sin(v) * 1.732050808;
+        vec3 t = clamp(vec3(m + m, -n - m, n - m) * z - kx, 0.0, 1.0);
+        vec2 qx = d + (c + b * t.x) * t.x;
+        vec2 qy = d + (c + b * t.y) * t.y;
+        res = min(dot(qx, qx), dot(qy, qy));
+    }
+    return sqrt(res);
+}
+
+int wind_line(vec2 a, vec2 b, vec2 p) {
+    if (a.y <= p.y) {
+        if (b.y > p.y && ((b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)) > 0.0) return 1;
+    } else {
+        if (b.y <= p.y && ((b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)) < 0.0) return -1;
+    }
+    return 0;
+}
+
+void main() {
+    if (vType == 5u) { // Bitmap Glyph
+        float alpha = texture(uFontAtlas, vUV).r;
+        if (alpha <= 0.01) discard;
+        oColor = vec4(vFillCol.rgb, vFillCol.a * alpha);
+        return;
+    }
+
+    if (vType == 6u) { // Image Blit
+        vec4 texel = texture(uBlitTex, vUV) * vFillCol;
+        if (texel.a <= 0.001) discard;
+        oColor = texel;
+        return;
+    }
+
+    float d = 1e5;
+    if (vType == 1u || vType == 2u) {
+        vec2 halfSize = vGeom.zw * 0.5;
+        vec2 center   = vGeom.xy + halfSize;
+        float r = (vType == 2u) ? min(vParams.x, min(halfSize.x, halfSize.y)) : 0.0;
+        d = sd_rounded_box(vLocalPos - center, halfSize, r);
+    } else if (vType == 3u) {
+        d = length(vLocalPos - vGeom.xy) - vGeom.z;
+    } else if (vType == 4u) {
+        d = sd_segment(vLocalPos, vGeom.xy, vGeom.zw) - vParams.y * 0.5;
+    } else if (vType == 7u) { // Custom Polygon & Quadratic Bezier Path
+        int segStart = int(vParams.x + 0.5);
+        int segCount = int(vParams.z + 0.5);
+        int wn = 0;
+        for (int i = 0; i < segCount; ++i) {
+            int idx = (segStart + i) * 2;
+            vec4 s0 = texelFetch(uPathSegs, idx + 0);
+            vec4 s1 = texelFetch(uPathSegs, idx + 1);
+            vec2 p0 = s0.xy;
+            vec2 p1 = s0.zw;
+            vec2 p2 = s1.xy;
+            if (s1.z > 0.5) {
+                d = min(d, sd_bezier(vLocalPos, p0, p1, p2));
+                if ((vFlags & 1u) != 0u) {
+                    vec2 prev = p0;
+                    for (int k = 1; k <= 8; ++k) {
+                        float t = float(k) * 0.125;
+                        float mt = 1.0 - t;
+                        vec2 curr = mt * mt * p0 + 2.0 * mt * t * p1 + t * t * p2;
+                        wn += wind_line(prev, curr, vLocalPos);
+                        prev = curr;
+                    }
+                }
+            } else {
+                d = min(d, sd_segment(vLocalPos, p0, p2));
+                if ((vFlags & 1u) != 0u) {
+                    wn += wind_line(p0, p2, vLocalPos);
+                }
+            }
+        }
+        if ((vFlags & 1u) != 0u && wn != 0) {
+            d = -d;
+        }
+    }
+
+    float aa = 1.0 / vPixelScale;
+    vec4 col = vec4(0.0);
+
+    if ((vFlags & 1u) != 0u) {
+        float fillAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+        col = vec4(vFillCol.rgb, vFillCol.a * fillAlpha);
+    }
+
+    if ((vFlags & 2u) != 0u) {
+        float halfW = (vType == 4u) ? 0.0 : (vParams.y * 0.5);
+        float sdStroke = (vType == 4u) ? d : (abs(d) - halfW);
+        float strokeAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, sdStroke);
+        vec4 sCol = vec4(vStrokeCol.rgb, vStrokeCol.a * strokeAlpha);
+        col.rgb = mix(col.rgb, sCol.rgb, sCol.a);
+        col.a   = max(col.a, sCol.a);
+    }
+
+    if (col.a <= 0.001) discard;
+    oColor = col;
+}
+)GLSL";
+
+const char* kBlendFS = R"GLSL(
+#version 330 core
+uniform sampler2D uDst;
+uniform sampler2D uSrc;
+uniform int       uBlendMode;
+uniform float     uOpacity;
+in vec2 vUV;
+out vec4 oColor;
+
+void main() {
+    vec4 dst = texture(uDst, vUV);
+    vec4 src = texture(uSrc, vUV);
+    float a  = src.a * uOpacity;
+
+    vec3 blended = src.rgb;
+    if (uBlendMode == 1)      blended = dst.rgb * src.rgb;
+    else if (uBlendMode == 2) blended = 1.0 - (1.0 - dst.rgb) * (1.0 - src.rgb);
+    else if (uBlendMode == 3) blended = mix(2.0 * dst.rgb * src.rgb,
+                                            1.0 - 2.0 * (1.0 - dst.rgb) * (1.0 - src.rgb),
+                                            step(0.5, dst.rgb));
+    else if (uBlendMode == 4) { oColor = vec4(dst.rgb, dst.a * a); return; }
+    else if (uBlendMode == 5) { oColor = vec4(dst.rgb, dst.a * (1.0 - a)); return; }
+
+    vec3 outRgb = mix(dst.rgb, blended, a);
+    float outA  = a + dst.a * (1.0 - a);
+    oColor = vec4(outRgb, outA);
+}
+)GLSL";
+
+const char* kPostFS = R"GLSL(
+#version 330 core
+uniform sampler2D uTex;
+uniform vec2      uResolution;
+uniform int       uOp;
+uniform vec4      uColor;
+uniform vec4      uParams;
+in vec2 vUV;
+out vec4 oColor;
+
+float hash13(vec3 p3) {
+    p3 = fract(p3 * 0.1031);
+    p3 += dot(p3, p3.zyx + 31.32);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    vec4 col = texture(uTex, vUV);
+    if (uOp == 1) { // Grain
+        float n = hash13(vec3(gl_FragCoord.xy, uParams.y)) - 0.5;
+        col.rgb += n * uParams.x;
+    } else if (uOp == 2) { // Posterize
+        float levels = max(2.0, uParams.x);
+        col.rgb = floor(col.rgb * levels + 0.5) / levels;
+    } else if (uOp == 3) { // Threshold
+        float luma = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+        float soft = max(0.001, uParams.y);
+        col.rgb = vec3(smoothstep(uParams.x - soft, uParams.x + soft, luma));
+    } else if (uOp == 4) { // ChromaticShift
+        vec2 off = uParams.xy / uResolution;
+        col.r = texture(uTex, vUV + off).r;
+        col.b = texture(uTex, vUV - off).b;
+    } else if (uOp == 5) { // BoxBlur
+        vec2 texel = (uParams.x * 0.5) / uResolution;
+        vec4 sum = vec4(0.0);
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x)
+                sum += texture(uTex, vUV + vec2(x, y) * texel);
+        col = sum / 9.0;
+    } else if (uOp == 6) { // Letterbox
+        float curAspect = uResolution.x / max(uResolution.y, 1.0);
+        float targetAspect = max(uParams.x, 0.1);
+        if (curAspect < targetAspect) {
+            float bar = (1.0 - (curAspect / targetAspect)) * 0.5;
+            if (vUV.y < bar || vUV.y > 1.0 - bar) col = uColor;
+        }
+    }
+    oColor = col;
+}
+)GLSL";
+
+uint32_t compile_program(const char* vs_src, const char* fs_src) {
+    auto compile = [](GLenum type, const char* src) -> uint32_t {
+        uint32_t s = glCreateShader(type);
+        glShaderSource(s, 1, &src, nullptr);
+        glCompileShader(s);
+        return s;
+    };
+    uint32_t vs = compile(GL_VERTEX_SHADER, vs_src);
+    uint32_t fs = compile(GL_FRAGMENT_SHADER, fs_src);
+    uint32_t p  = glCreateProgram();
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    return p;
+}
+
+void make_fbo(uint32_t w, uint32_t h, uint32_t& fbo, uint32_t& tex) {
+    glGenFramebuffers(1, &fbo);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+}
+
+// Built-in uncompressed/RLE TGA (24/32-bit) & binary P6 PPM decoder
+bool decode_tga_or_ppm(const char* path, uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_rgba) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (data.size() < 12) return false;
+
+    // Check binary P6 PPM ("P6\n...")
+    if (data[0] == 'P' && data[1] == '6' && (data[2] == '\n' || data[2] == '\r' || data[2] == ' ')) {
+        size_t pos = 2;
+        auto next_int = [&]() -> int {
+            while (pos < data.size()) {
+                if (data[pos] == '#') { while (pos < data.size() && data[pos] != '\n') ++pos; }
+                else if (data[pos] <= ' ') ++pos;
+                else break;
+            }
+            int v = 0;
+            while (pos < data.size() && data[pos] >= '0' && data[pos] <= '9') {
+                v = v * 10 + (data[pos++] - '0');
+            }
+            return v;
+        };
+        int w = next_int(), h = next_int(), maxv = next_int();
+        if (w <= 0 || h <= 0 || maxv <= 0 || pos >= data.size()) return false;
+        ++pos; // Single whitespace after maxv
+        size_t rgb_bytes = size_t(w) * size_t(h) * 3;
+        if (pos + rgb_bytes > data.size()) return false;
+        out_w = uint32_t(w);
+        out_h = uint32_t(h);
+        out_rgba.resize(size_t(w) * size_t(h) * 4);
+        for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
+            out_rgba[i * 4 + 0] = data[pos + i * 3 + 0];
+            out_rgba[i * 4 + 1] = data[pos + i * 3 + 1];
+            out_rgba[i * 4 + 2] = data[pos + i * 3 + 2];
+            out_rgba[i * 4 + 3] = 255;
+        }
+        return true;
+    }
+
+    // Parse 18-byte TGA header (image_type 2 = uncompressed true-color, 10 = RLE true-color)
+    if (data.size() < 18) return false;
+    uint8_t id_len   = data[0];
+    uint8_t img_type = data[2];
+    uint16_t w       = uint16_t(data[12]) | (uint16_t(data[13]) << 8);
+    uint16_t h       = uint16_t(data[14]) | (uint16_t(data[15]) << 8);
+    uint8_t bpp      = data[16];
+    uint8_t desc     = data[17];
+    if ((img_type != 2 && img_type != 10) || (bpp != 24 && bpp != 32) || w == 0 || h == 0) return false;
+
+    size_t bytes_pp = bpp / 8;
+    size_t src_pos  = 18 + id_len;
+    size_t px_count = size_t(w) * size_t(h);
+    out_w = w;
+    out_h = h;
+    out_rgba.resize(px_count * 4);
+
+    bool top_origin = (desc & 0x20) != 0;
+    auto write_px = [&](size_t idx, const uint8_t* bgra) {
+        size_t x = idx % w;
+        size_t y = idx / w;
+        size_t dst_y = top_origin ? y : (size_t(h) - 1 - y);
+        size_t dst = (dst_y * w + x) * 4;
+        out_rgba[dst + 0] = bgra[2];
+        out_rgba[dst + 1] = bgra[1];
+        out_rgba[dst + 2] = bgra[0];
+        out_rgba[dst + 3] = (bytes_pp == 4) ? bgra[3] : 255;
+    };
+
+    if (img_type == 2) {
+        if (src_pos + px_count * bytes_pp > data.size()) return false;
+        for (size_t i = 0; i < px_count; ++i) {
+            write_px(i, &data[src_pos + i * bytes_pp]);
+        }
+        return true;
+    }
+
+    // RLE true-color TGA (type 10)
+    size_t idx = 0;
+    while (idx < px_count && src_pos < data.size()) {
+        uint8_t pkt = data[src_pos++];
+        size_t run = size_t(pkt & 0x7F) + 1;
+        if (pkt & 0x80) {
+            if (src_pos + bytes_pp > data.size()) return false;
+            for (size_t k = 0; k < run && idx < px_count; ++k, ++idx) {
+                write_px(idx, &data[src_pos]);
+            }
+            src_pos += bytes_pp;
+        } else {
+            if (src_pos + run * bytes_pp > data.size()) return false;
+            for (size_t k = 0; k < run && idx < px_count; ++k, ++idx) {
+                write_px(idx, &data[src_pos + k * bytes_pp]);
+            }
+            src_pos += run * bytes_pp;
+        }
+    }
+    return idx == px_count;
+}
+
+} // namespace
+
+OpenGLRenderer::OpenGLRenderer(uint32_t width, uint32_t height)
+    : width_(width), height_(height) {
+#if defined(_WIN32)
+    masl_load_win32_gl();
+#endif
+
+    glGenVertexArrays(1, &empty_vao_);
+    glGenBuffers(1, &cmd_tbo_buf_);
+    glGenTextures(1, &cmd_tbo_tex_);
+    glGenBuffers(1, &seg_tbo_buf_);
+    glGenTextures(1, &seg_tbo_tex_);
+
+    // 1x1 white fallback texture for unbound blit asset IDs
+    uint8_t white[4] = {255, 255, 255, 255};
+    glGenTextures(1, &fallback_tex_);
+    glBindTexture(GL_TEXTURE_2D, fallback_tex_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    sdf_prog_   = compile_program(kSdfPrimVS, kSdfPrimFS);
+    blend_prog_ = compile_program(kFullScreenVS, kBlendFS);
+    post_prog_  = compile_program(kFullScreenVS, kPostFS);
+
+    create_font_atlas();
+    rebuild_targets();
+}
+
+OpenGLRenderer::~OpenGLRenderer() {
+    destroy_targets();
+    for (uint32_t tex : asset_textures_) {
+        if (tex) glDeleteTextures(1, &tex);
+    }
+    glDeleteProgram(sdf_prog_);
+    glDeleteProgram(blend_prog_);
+    glDeleteProgram(post_prog_);
+    glDeleteTextures(1, &fallback_tex_);
+    glDeleteTextures(1, &font_tex_);
+    glDeleteTextures(1, &seg_tbo_tex_);
+    glDeleteBuffers(1, &seg_tbo_buf_);
+    glDeleteTextures(1, &cmd_tbo_tex_);
+    glDeleteBuffers(1, &cmd_tbo_buf_);
+    glDeleteVertexArrays(1, &empty_vao_);
+}
+
+bool OpenGLRenderer::upload_image_rgba(uint32_t asset_id, uint32_t width, uint32_t height, const uint8_t* rgba) {
+    if (asset_id >= MAX_ASSETS || width == 0 || height == 0 || !rgba) return false;
+    if (!asset_textures_[asset_id]) {
+        glGenTextures(1, &asset_textures_[asset_id]);
+    }
+    glBindTexture(GL_TEXTURE_2D, asset_textures_[asset_id]);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return true;
+}
+
+bool OpenGLRenderer::load_image_file(uint32_t asset_id, const char* file_path) {
+    if (!file_path) return false;
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    if (!decode_tga_or_ppm(file_path, w, h, rgba)) {
+        return false;
+    }
+    return upload_image_rgba(asset_id, w, h, rgba.data());
+}
+
+void OpenGLRenderer::create_font_atlas() {
+    constexpr uint32_t ATLAS_W = 128;
+    constexpr uint32_t ATLAS_H = 48;
+    uint8_t pixels[ATLAS_W * ATLAS_H] = {};
+
+    for (uint32_t g = 0; g < 95; ++g) {
+        uint32_t gx = (g % 16) * 8;
+        uint32_t gy = (g / 16) * 8;
+        for (uint32_t row = 0; row < 8; ++row) {
+            uint8_t bits = kFont8x8[g][row];
+            for (uint32_t col = 0; col < 8; ++col) {
+                if (bits & (0x80u >> col)) {
+                    pixels[(gy + row) * ATLAS_W + (gx + col)] = 255;
+                }
+            }
+        }
+    }
+
+    glGenTextures(1, &font_tex_);
+    glBindTexture(GL_TEXTURE_2D, font_tex_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, ATLAS_W, ATLAS_H, 0, GL_RED, GL_UNSIGNED_BYTE, pixels);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+void OpenGLRenderer::rebuild_targets() {
+    destroy_targets();
+    make_fbo(width_, height_, layer_fbo_, layer_tex_);
+    make_fbo(width_, height_, scene_fbo_, scene_tex_);
+    make_fbo(width_, height_, ping_fbo_,  ping_tex_);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void OpenGLRenderer::destroy_targets() {
+    if (layer_fbo_) { glDeleteFramebuffers(1, &layer_fbo_); glDeleteTextures(1, &layer_tex_); }
+    if (scene_fbo_) { glDeleteFramebuffers(1, &scene_fbo_); glDeleteTextures(1, &scene_tex_); }
+    if (ping_fbo_)  { glDeleteFramebuffers(1, &ping_fbo_);  glDeleteTextures(1, &ping_tex_);  }
+    layer_fbo_ = scene_fbo_ = ping_fbo_ = 0;
+}
+
+void OpenGLRenderer::resize(uint32_t width, uint32_t height) {
+    if (width == width_ && height == height_) return;
+    width_ = width;
+    height_ = height;
+    rebuild_targets();
+}
+
+void OpenGLRenderer::render(const FramePacket& pkt) {
+    glViewport(0, 0, width_, height_);
+    glBindVertexArray(empty_vao_);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo_);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (pkt.command_count > 0) {
+        glBindBuffer(GL_TEXTURE_BUFFER, cmd_tbo_buf_);
+        glBufferData(GL_TEXTURE_BUFFER,
+                     pkt.command_count * sizeof(DrawCmd),
+                     pkt.commands,
+                     GL_STREAM_DRAW);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_BUFFER, cmd_tbo_tex_);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, cmd_tbo_buf_);
+    }
+
+    if (pkt.path_seg_count > 0) {
+        glBindBuffer(GL_TEXTURE_BUFFER, seg_tbo_buf_);
+        glBufferData(GL_TEXTURE_BUFFER,
+                     pkt.path_seg_count * sizeof(PathSeg),
+                     pkt.path_segments,
+                     GL_STREAM_DRAW);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_BUFFER, seg_tbo_tex_);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, seg_tbo_buf_);
+    }
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, font_tex_);
+
+    for (uint32_t i = 0; i < pkt.layer_count; ++i) {
+        const LayerSlice& L = pkt.layers[i];
+
+        glBindFramebuffer(GL_FRAMEBUFFER, layer_fbo_);
+        if (L.has_clear) {
+            float r = ((L.clear_color >>  0) & 0xFF) / 255.0f;
+            float g = ((L.clear_color >>  8) & 0xFF) / 255.0f;
+            float b = ((L.clear_color >> 16) & 0xFF) / 255.0f;
+            float a = ((L.clear_color >> 24) & 0xFF) / 255.0f;
+            glClearColor(r, g, b, a);
+        } else {
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        if (L.cmd_count > 0) {
+            glEnable(GL_BLEND);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+            glUseProgram(sdf_prog_);
+            glUniform1i(glGetUniformLocation(sdf_prog_, "uCommands"), 0);
+            glUniform1i(glGetUniformLocation(sdf_prog_, "uFontAtlas"), 1);
+            glUniform1i(glGetUniformLocation(sdf_prog_, "uPathSegs"), 2);
+            glUniform1i(glGetUniformLocation(sdf_prog_, "uBlitTex"), 3);
+            glUniform2f(glGetUniformLocation(sdf_prog_, "uResolution"), float(width_), float(height_));
+            glUniform4f(glGetUniformLocation(sdf_prog_, "uCamRow0"),
+                        pkt.camera.xform[0], pkt.camera.xform[2], pkt.camera.xform[4], 0.0f);
+            glUniform4f(glGetUniformLocation(sdf_prog_, "uCamRow1"),
+                        pkt.camera.xform[1], pkt.camera.xform[3], pkt.camera.xform[5], 0.0f);
+
+            GLint base_loc = glGetUniformLocation(sdf_prog_, "uBaseInstance");
+
+            // Batch contiguous commands; split only when switching Blit textures
+            uint32_t cursor = L.cmd_offset;
+            uint32_t end    = L.cmd_offset + L.cmd_count;
+            while (cursor < end) {
+                const DrawCmd& first = pkt.commands[cursor];
+                bool is_blit = (first.type == static_cast<uint32_t>(PrimType::Blit));
+                uint32_t run = 1;
+
+                if (is_blit) {
+                    while (cursor + run < end &&
+                           pkt.commands[cursor + run].type == static_cast<uint32_t>(PrimType::Blit) &&
+                           pkt.commands[cursor + run].asset_id == first.asset_id) {
+                        ++run;
+                    }
+                    uint32_t aid = first.asset_id;
+                    uint32_t tex = (aid < MAX_ASSETS && asset_textures_[aid]) ? asset_textures_[aid] : fallback_tex_;
+                    glActiveTexture(GL_TEXTURE3);
+                    glBindTexture(GL_TEXTURE_2D, tex);
+                } else {
+                    while (cursor + run < end &&
+                           pkt.commands[cursor + run].type != static_cast<uint32_t>(PrimType::Blit)) {
+                        ++run;
+                    }
+                }
+
+                glUniform1i(base_loc, static_cast<int>(cursor));
+                glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, run);
+                cursor += run;
+            }
+
+            glDisable(GL_BLEND);
+        }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+        glUseProgram(blend_prog_);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, scene_tex_);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, layer_tex_);
+        glUniform1i(glGetUniformLocation(blend_prog_, "uDst"), 0);
+        glUniform1i(glGetUniformLocation(blend_prog_, "uSrc"), 1);
+        glUniform1i(glGetUniformLocation(blend_prog_, "uBlendMode"), static_cast<int>(L.blend));
+        glUniform1f(glGetUniformLocation(blend_prog_, "uOpacity"), L.opacity);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        std::swap(scene_fbo_, ping_fbo_);
+        std::swap(scene_tex_, ping_tex_);
+    }
+
+    for (uint32_t i = 0; i < pkt.post_count; ++i) {
+        const PostPass& P = pkt.post_passes[i];
+        glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+        glUseProgram(post_prog_);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, scene_tex_);
+        glUniform1i(glGetUniformLocation(post_prog_, "uTex"), 0);
+        glUniform2f(glGetUniformLocation(post_prog_, "uResolution"), float(width_), float(height_));
+        glUniform1i(glGetUniformLocation(post_prog_, "uOp"), static_cast<int>(P.op));
+        glUniform4f(glGetUniformLocation(post_prog_, "uColor"),
+                    ((P.color >>  0) & 0xFF) / 255.0f,
+                    ((P.color >>  8) & 0xFF) / 255.0f,
+                    ((P.color >> 16) & 0xFF) / 255.0f,
+                    ((P.color >> 24) & 0xFF) / 255.0f);
+        glUniform4fv(glGetUniformLocation(post_prog_, "uParams"), 1, P.params);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        std::swap(scene_fbo_, ping_fbo_);
+        std::swap(scene_tex_, ping_tex_);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void OpenGLRenderer::blit_to_screen(uint32_t window_w, uint32_t window_h) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, window_w, window_h);
+    glClearColor(0.06f, 0.06f, 0.07f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    float src_aspect = float(width_) / std::max(float(height_), 1.0f);
+    float dst_aspect = float(window_w) / std::max(float(window_h), 1.0f);
+    int vx = 0, vy = 0, vw = int(window_w), vh = int(window_h);
+    if (dst_aspect > src_aspect) {
+        vw = int(float(window_h) * src_aspect);
+        vx = (int(window_w) - vw) / 2;
+    } else {
+        vh = int(float(window_w) / src_aspect);
+        vy = (int(window_h) - vh) / 2;
+    }
+    glViewport(vx, vy, vw, vh);
+
+    glBindVertexArray(empty_vao_);
+    glUseProgram(post_prog_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, scene_tex_);
+    glUniform1i(glGetUniformLocation(post_prog_, "uTex"), 0);
+    glUniform2f(glGetUniformLocation(post_prog_, "uResolution"), float(width_), float(height_));
+    glUniform1i(glGetUniformLocation(post_prog_, "uOp"), 0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+} // namespace masl

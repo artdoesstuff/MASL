@@ -1,0 +1,764 @@
+#include "vm.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace masl {
+
+namespace {
+
+constexpr float PI = 3.14159265358979323846f;
+
+inline float eval_ease(EaseType type, float t) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    switch (type) {
+        case EaseType::Linear:     return t;
+        case EaseType::SineIn:     return 1.0f - std::cos((t * PI) * 0.5f);
+        case EaseType::SineOut:    return std::sin((t * PI) * 0.5f);
+        case EaseType::SineInOut:  return -(std::cos(PI * t) - 1.0f) * 0.5f;
+        case EaseType::QuadIn:     return t * t;
+        case EaseType::QuadOut:    return 1.0f - (1.0f - t) * (1.0f - t);
+        case EaseType::QuadInOut:  return t < 0.5f ? 2.0f * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 2.0f) * 0.5f;
+        case EaseType::CubicIn:    return t * t * t;
+        case EaseType::CubicOut:   return 1.0f - std::pow(1.0f - t, 3.0f);
+        case EaseType::CubicInOut: return t < 0.5f ? 4.0f * t * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 3.0f) * 0.5f;
+        case EaseType::QuintIn:    return t * t * t * t * t;
+        case EaseType::QuintOut:   return 1.0f - std::pow(1.0f - t, 5.0f);
+        case EaseType::QuintInOut: return t < 0.5f ? 16.0f * t * t * t * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 5.0f) * 0.5f;
+    }
+    return t;
+}
+
+struct Mat2D {
+    float m[6];
+
+    static Mat2D identity() noexcept { return {{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}}; }
+
+    static Mat2D mul(const Mat2D& p, const Mat2D& c) noexcept {
+        return {{
+            p.m[0] * c.m[0] + p.m[2] * c.m[1],
+            p.m[1] * c.m[0] + p.m[3] * c.m[1],
+            p.m[0] * c.m[2] + p.m[2] * c.m[3],
+            p.m[1] * c.m[2] + p.m[3] * c.m[3],
+            p.m[0] * c.m[4] + p.m[2] * c.m[5] + p.m[4],
+            p.m[1] * c.m[4] + p.m[3] * c.m[5] + p.m[5]
+        }};
+    }
+};
+
+uint32_t fnv1a_hash(const std::string& s) noexcept {
+    uint32_t h = 2166136261u;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+inline uint32_t f32_to_u32_bits(float v) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof(uint32_t));
+    return u;
+}
+
+inline float u32_to_f32_bits(uint32_t u) noexcept {
+    float v;
+    std::memcpy(&v, &u, sizeof(float));
+    return v;
+}
+
+struct CallFrame {
+    uint32_t return_ip;
+    uint32_t local_base;
+};
+
+struct PathBuilder {
+    bool     active      = false;
+    uint32_t seg_offset  = 0;
+    float    sub_start_x = 0.0f;
+    float    sub_start_y = 0.0f;
+    float    cur_x       = 0.0f;
+    float    cur_y       = 0.0f;
+    bool     has_point   = false;
+    float    min_x       =  1e9f;
+    float    min_y       =  1e9f;
+    float    max_x       = -1e9f;
+    float    max_y       = -1e9f;
+
+    void include_pt(float x, float y) noexcept {
+        min_x = std::min(min_x, x);
+        min_y = std::min(min_y, y);
+        max_x = std::max(max_x, x);
+        max_y = std::max(max_y, y);
+    }
+
+    void add_line(PathSeg* segs, uint32_t& count, uint32_t max_segs, float x1, float y1) noexcept {
+        if (!has_point || count >= max_segs) return;
+        PathSeg& s = segs[count++];
+        s.p0x = cur_x; s.p0y = cur_y;
+        s.p1x = 0.0f;  s.p1y = 0.0f;
+        s.p2x = x1;    s.p2y = y1;
+        s.is_quad = 0.0f;
+        s.pad = 0.0f;
+        include_pt(cur_x, cur_y);
+        include_pt(x1, y1);
+        cur_x = x1;
+        cur_y = y1;
+    }
+
+    void add_quad(PathSeg* segs, uint32_t& count, uint32_t max_segs,
+                  float cx, float cy, float x1, float y1) noexcept {
+        if (!has_point || count >= max_segs) return;
+        PathSeg& s = segs[count++];
+        s.p0x = cur_x; s.p0y = cur_y;
+        s.p1x = cx;    s.p1y = cy;
+        s.p2x = x1;    s.p2y = y1;
+        s.is_quad = 1.0f;
+        s.pad = 0.0f;
+        include_pt(cur_x, cur_y);
+        include_pt(cx, cy);
+        include_pt(x1, y1);
+        cur_x = x1;
+        cur_y = y1;
+    }
+};
+
+void emit_string_glyphs(const std::string& text,
+                        float x, float y, float size,
+                        float align, uint32_t color, uint32_t flags,
+                        const float xform[6],
+                        DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds) noexcept {
+    if (text.empty() || size <= 0.0f) return;
+    const float glyph_w = size * 0.72f;
+    const float glyph_h = size;
+    const float advance = size * 0.78f;
+    const float total_w = float(text.size()) * advance;
+    float cursor_x = x - total_w * align;
+
+    for (unsigned char ch : text) {
+        if (ch > 32 && ch <= 126 && cmd_count < max_cmds) {
+            uint32_t idx = ch - 32;
+            uint32_t col = idx % 16;
+            uint32_t row = idx / 16;
+
+            DrawCmd& c = cmds[cmd_count++];
+            std::memset(&c, 0, sizeof(DrawCmd));
+            c.type       = static_cast<uint32_t>(PrimType::Glyph);
+            c.flags      = flags | PRIM_HAS_FILL;
+            c.fill_color = color;
+            std::memcpy(c.xform, xform, sizeof(c.xform));
+            c.geom[0]    = cursor_x;
+            c.geom[1]    = y;
+            c.geom[2]    = glyph_w;
+            c.geom[3]    = glyph_h;
+            c.params[0]  = float(col * 8) / 128.0f;
+            c.params[1]  = float(row * 8) / 48.0f;
+            c.params[2]  = float((col + 1) * 8) / 128.0f;
+            c.params[3]  = float((row + 1) * 8) / 48.0f;
+        }
+        cursor_x += advance;
+    }
+}
+
+} // namespace
+
+bool VirtualMachine::eval(const CompiledProgram& prog,
+                          float time_sec,
+                          FrameArena& arena,
+                          FramePacket& out_packet,
+                          std::string& out_error) {
+    arena.reset();
+    std::memset(&out_packet, 0, sizeof(FramePacket));
+
+    out_packet.width       = prog.width;
+    out_packet.height      = prog.height;
+    out_packet.time_sec    = std::max(0.0f, time_sec);
+    out_packet.frame_index = static_cast<uint32_t>(std::floor(out_packet.time_sec * prog.fps));
+    out_packet.camera.zoom = 1.0f;
+    Mat2D id = Mat2D::identity();
+    std::memcpy(out_packet.camera.xform, id.m, sizeof(id.m));
+
+    if (prog.shots.empty()) {
+        return true;
+    }
+
+    const ShotDef* active_shot = &prog.shots.back();
+    for (const auto& s : prog.shots) {
+        if (out_packet.time_sec >= s.start_sec &&
+            out_packet.time_sec < (s.start_sec + s.duration_sec)) {
+            active_shot = &s;
+            break;
+        }
+    }
+
+    const float shot_time = std::clamp(out_packet.time_sec - active_shot->start_sec,
+                                       0.0f, active_shot->duration_sec);
+    const float shot_dur  = active_shot->duration_sec;
+
+    constexpr uint32_t MAX_CMDS   = 16384;
+    constexpr uint32_t MAX_SEGS   = 16384;
+    constexpr uint32_t MAX_LAYERS = 64;
+    constexpr uint32_t MAX_POST   = 32;
+
+    DrawCmd*    cmds   = arena.alloc<DrawCmd>(MAX_CMDS);
+    PathSeg*    segs   = arena.alloc<PathSeg>(MAX_SEGS);
+    LayerSlice* layers = arena.alloc<LayerSlice>(MAX_LAYERS);
+    PostPass*   posts  = arena.alloc<PostPass>(MAX_POST);
+
+    if (!cmds || !segs || !layers || !posts) {
+        out_error = "FrameArena capacity exceeded";
+        return false;
+    }
+
+    uint32_t           cmd_count      = 0;
+    uint32_t           seg_count      = 0;
+    uint32_t           layer_count    = 0;
+    uint32_t           post_count     = 0;
+    bool               in_layer       = false;
+    const std::string* active_cap_str = nullptr;
+    PathBuilder        pb{};
+
+    float     stack[MAX_STACK];
+    uint32_t  sp = 0;
+
+    float     locals[MAX_LOCALS] = {};
+    uint32_t  local_base = 0;
+
+    CallFrame call_stack[MAX_CALL_DEPTH];
+    uint32_t  csp = 0;
+
+    Mat2D     xform_stack[MAX_XFORM_DEPTH];
+    uint32_t  xsp = 0;
+    xform_stack[0] = Mat2D::identity();
+
+    const uint8_t* code      = prog.code.data();
+    const size_t   code_size = prog.code.size();
+    uint32_t       ip        = active_shot->code_offset;
+    uint32_t       fuel      = MAX_INSTRUCTIONS;
+
+    auto push = [&](float v) -> bool {
+        if (sp >= MAX_STACK) { out_error = "VM stack overflow"; return false; }
+        stack[sp++] = v;
+        return true;
+    };
+    auto pop = [&]() -> float {
+        return sp > 0 ? stack[--sp] : 0.0f;
+    };
+    auto read_u8  = [&]() -> uint8_t  { return code[ip++]; };
+    auto read_u16 = [&]() -> uint16_t {
+        uint16_t v = uint16_t(code[ip]) | (uint16_t(code[ip + 1]) << 8);
+        ip += 2;
+        return v;
+    };
+    auto read_i16 = [&]() -> int16_t { return static_cast<int16_t>(read_u16()); };
+
+    while (ip < code_size) {
+        if (--fuel == 0) {
+            out_error = "VM instruction budget exceeded (infinite loop guard)";
+            return false;
+        }
+
+        const auto op = static_cast<OpCode>(read_u8());
+        switch (op) {
+            case OpCode::CONST_F32: {
+                uint16_t idx = read_u16();
+                if (!push(prog.f32_pool[idx])) return false;
+                break;
+            }
+            case OpCode::CONST_U32: {
+                uint16_t idx = read_u16();
+                if (!push(u32_to_f32_bits(prog.u32_pool[idx]))) return false;
+                break;
+            }
+            case OpCode::LOAD_LOCAL: {
+                uint8_t slot = read_u8();
+                if (!push(locals[local_base + slot])) return false;
+                break;
+            }
+            case OpCode::STORE_LOCAL: {
+                uint8_t slot = read_u8();
+                locals[local_base + slot] = pop();
+                break;
+            }
+            case OpCode::LOAD_TIME:      if (!push(out_packet.time_sec)) return false; break;
+            case OpCode::LOAD_FRAME:     if (!push(float(out_packet.frame_index))) return false; break;
+            case OpCode::LOAD_SHOT_TIME: if (!push(shot_time)) return false; break;
+            case OpCode::LOAD_SHOT_DUR:  if (!push(shot_dur)) return false; break;
+
+            case OpCode::ADD: { float b = pop(), a = pop(); push(a + b); break; }
+            case OpCode::SUB: { float b = pop(), a = pop(); push(a - b); break; }
+            case OpCode::MUL: { float b = pop(), a = pop(); push(a * b); break; }
+            case OpCode::DIV: { float b = pop(), a = pop(); push(b != 0.0f ? a / b : 0.0f); break; }
+            case OpCode::MOD: { float b = pop(), a = pop(); push(b != 0.0f ? std::fmod(a, b) : 0.0f); break; }
+            case OpCode::NEG: { push(-pop()); break; }
+            case OpCode::ABS: { push(std::fabs(pop())); break; }
+            case OpCode::SIN: { push(std::sin(pop())); break; }
+            case OpCode::COS: { push(std::cos(pop())); break; }
+            case OpCode::MIN: { float b = pop(), a = pop(); push(std::min(a, b)); break; }
+            case OpCode::MAX: { float b = pop(), a = pop(); push(std::max(a, b)); break; }
+            case OpCode::CLAMP: {
+                float hi = pop(), lo = pop(), v = pop();
+                push(std::clamp(v, lo, hi));
+                break;
+            }
+            case OpCode::FLOOR: { push(std::floor(pop())); break; }
+            case OpCode::SMOOTHSTEP: {
+                float x = pop(), e1 = pop(), e0 = pop();
+                float t = std::clamp((x - e0) / (e1 - e0 + 1e-6f), 0.0f, 1.0f);
+                push(t * t * (3.0f - 2.0f * t));
+                break;
+            }
+
+            case OpCode::CMP_LT: { float b = pop(), a = pop(); push(a <  b ? 1.0f : 0.0f); break; }
+            case OpCode::CMP_LE: { float b = pop(), a = pop(); push(a <= b ? 1.0f : 0.0f); break; }
+            case OpCode::CMP_GT: { float b = pop(), a = pop(); push(a >  b ? 1.0f : 0.0f); break; }
+            case OpCode::CMP_GE: { float b = pop(), a = pop(); push(a >= b ? 1.0f : 0.0f); break; }
+            case OpCode::CMP_EQ: { float b = pop(), a = pop(); push(std::fabs(a - b) < 1e-5f ? 1.0f : 0.0f); break; }
+            case OpCode::CMP_NE: { float b = pop(), a = pop(); push(std::fabs(a - b) >= 1e-5f ? 1.0f : 0.0f); break; }
+
+            case OpCode::JMP: {
+                int16_t off = read_i16();
+                ip = uint32_t(int32_t(ip) + off);
+                break;
+            }
+            case OpCode::JMP_IF_FALSE: {
+                int16_t off = read_i16();
+                if (pop() == 0.0f) {
+                    ip = uint32_t(int32_t(ip) + off);
+                }
+                break;
+            }
+            case OpCode::LOOP: {
+                int16_t off = read_i16();
+                ip = uint32_t(int32_t(ip) + off);
+                break;
+            }
+
+            case OpCode::CALL_RIG: {
+                uint16_t rig_idx   = read_u16();
+                uint8_t  arg_count = read_u8();
+                if (csp >= MAX_CALL_DEPTH || xsp + 1 >= MAX_XFORM_DEPTH) {
+                    out_error = "Rig call depth exceeded";
+                    return false;
+                }
+                const auto& rig = prog.rigs[rig_idx];
+                uint32_t next_base = local_base + 16;
+                if (next_base + rig.local_count >= MAX_LOCALS) {
+                    out_error = "VM local variable overflow";
+                    return false;
+                }
+                for (int i = int(arg_count) - 1; i >= 0; --i) {
+                    locals[next_base + i] = pop();
+                }
+                xform_stack[xsp + 1] = xform_stack[xsp];
+                ++xsp;
+
+                call_stack[csp++] = {ip, local_base};
+                local_base = next_base;
+                ip = rig.code_offset;
+                break;
+            }
+            case OpCode::RET_RIG: {
+                if (csp == 0) { out_error = "Unbalanced RET_RIG"; return false; }
+                --xsp;
+                auto frame = call_stack[--csp];
+                local_base = frame.local_base;
+                ip = frame.return_ip;
+                break;
+            }
+
+            case OpCode::TWEEN: {
+                auto ease = static_cast<EaseType>(read_u8());
+                float t1    = pop();
+                float t0    = pop();
+                float end_v = pop();
+                float beg_v = pop();
+                float raw_t = (t1 > t0) ? (shot_time - t0) / (t1 - t0) : (shot_time >= t0 ? 1.0f : 0.0f);
+                float k     = eval_ease(ease, raw_t);
+                push(beg_v + (end_v - beg_v) * k);
+                break;
+            }
+
+            case OpCode::PUSH_XFORM: {
+                if (xsp + 1 >= MAX_XFORM_DEPTH) { out_error = "Transform stack overflow"; return false; }
+                xform_stack[xsp + 1] = xform_stack[xsp];
+                ++xsp;
+                break;
+            }
+            case OpCode::POP_XFORM: {
+                if (xsp > 0) --xsp;
+                break;
+            }
+            case OpCode::TRANSLATE: {
+                float ty = pop(), tx = pop();
+                Mat2D t{{1.0f, 0.0f, 0.0f, 1.0f, tx, ty}};
+                xform_stack[xsp] = Mat2D::mul(xform_stack[xsp], t);
+                break;
+            }
+            case OpCode::ROTATE: {
+                float rad = pop() * (PI / 180.0f);
+                float c = std::cos(rad), s = std::sin(rad);
+                Mat2D r{{c, s, -s, c, 0.0f, 0.0f}};
+                xform_stack[xsp] = Mat2D::mul(xform_stack[xsp], r);
+                break;
+            }
+            case OpCode::SCALE: {
+                float sy = pop(), sx = pop();
+                Mat2D sc{{sx, 0.0f, 0.0f, sy, 0.0f, 0.0f}};
+                xform_stack[xsp] = Mat2D::mul(xform_stack[xsp], sc);
+                break;
+            }
+
+            case OpCode::SET_CAMERA: {
+                float pan_y = pop(), pan_x = pop(), zoom = pop();
+                float cx = prog.width * 0.5f;
+                float cy = prog.height * 0.5f;
+                out_packet.camera.zoom = zoom;
+                out_packet.camera.xform[0] = zoom;
+                out_packet.camera.xform[1] = 0.0f;
+                out_packet.camera.xform[2] = 0.0f;
+                out_packet.camera.xform[3] = zoom;
+                out_packet.camera.xform[4] = cx - (cx + pan_x) * zoom;
+                out_packet.camera.xform[5] = cy - (cy + pan_y) * zoom;
+                break;
+            }
+
+            case OpCode::BEGIN_LAYER: {
+                uint16_t str_idx = read_u16();
+                auto     blend   = static_cast<BlendMode>(read_u8());
+                float    opacity = pop();
+                if (layer_count >= MAX_LAYERS) { out_error = "Max layers exceeded"; return false; }
+                LayerSlice& L = layers[layer_count];
+                L.name_hash   = fnv1a_hash(prog.str_pool[str_idx]);
+                L.blend       = blend;
+                L.opacity     = std::clamp(opacity, 0.0f, 1.0f);
+                L.cmd_offset  = cmd_count;
+                L.cmd_count   = 0;
+                L.clear_color = 0;
+                L.has_clear   = false;
+                in_layer      = true;
+                break;
+            }
+            case OpCode::END_LAYER: {
+                if (in_layer) {
+                    layers[layer_count].cmd_count = cmd_count - layers[layer_count].cmd_offset;
+                    ++layer_count;
+                    in_layer = false;
+                }
+                break;
+            }
+            case OpCode::CLEAR_LAYER: {
+                uint32_t rgba = f32_to_u32_bits(pop());
+                if (in_layer) {
+                    layers[layer_count].clear_color = rgba;
+                    layers[layer_count].has_clear   = true;
+                }
+                break;
+            }
+
+            case OpCode::DRAW_RECT: {
+                uint8_t  flags    = read_u8();
+                float    stroke_w = pop();
+                uint32_t stroke   = f32_to_u32_bits(pop());
+                uint32_t fill     = f32_to_u32_bits(pop());
+                float    h        = pop();
+                float    w        = pop();
+                float    y        = pop();
+                float    x        = pop();
+                if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type         = static_cast<uint32_t>(PrimType::Rect);
+                c.flags        = flags;
+                c.fill_color   = fill;
+                c.stroke_color = stroke;
+                std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                c.feather      = 1.0f;
+                c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
+                c.params[1] = stroke_w;
+                break;
+            }
+
+            case OpCode::DRAW_ROUNDED_RECT: {
+                uint8_t  flags    = read_u8();
+                float    stroke_w = pop();
+                uint32_t stroke   = f32_to_u32_bits(pop());
+                uint32_t fill     = f32_to_u32_bits(pop());
+                float    r        = pop();
+                float    h        = pop();
+                float    w        = pop();
+                float    y        = pop();
+                float    x        = pop();
+                if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type         = static_cast<uint32_t>(PrimType::RoundedRect);
+                c.flags        = flags;
+                c.fill_color   = fill;
+                c.stroke_color = stroke;
+                std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                c.feather      = 1.0f;
+                c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
+                c.params[0] = r; c.params[1] = stroke_w;
+                break;
+            }
+
+            case OpCode::DRAW_CIRCLE: {
+                uint8_t  flags    = read_u8();
+                float    stroke_w = pop();
+                uint32_t stroke   = f32_to_u32_bits(pop());
+                uint32_t fill     = f32_to_u32_bits(pop());
+                float    r        = pop();
+                float    cy       = pop();
+                float    cx       = pop();
+                if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type         = static_cast<uint32_t>(PrimType::Circle);
+                c.flags        = flags;
+                c.fill_color   = fill;
+                c.stroke_color = stroke;
+                std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                c.feather      = 1.0f;
+                c.geom[0] = cx; c.geom[1] = cy; c.geom[2] = r; c.geom[3] = r;
+                c.params[0] = r; c.params[1] = stroke_w;
+                break;
+            }
+
+            case OpCode::DRAW_LINE: {
+                uint8_t  flags = read_u8();
+                uint32_t color = f32_to_u32_bits(pop());
+                float    width = pop();
+                float    y1    = pop();
+                float    x1    = pop();
+                float    y0    = pop();
+                float    x0    = pop();
+                if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type         = static_cast<uint32_t>(PrimType::Line);
+                c.flags        = flags;
+                c.stroke_color = color;
+                std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                c.feather      = 1.0f;
+                c.geom[0] = x0; c.geom[1] = y0; c.geom[2] = x1; c.geom[3] = y1;
+                c.params[1] = width;
+                break;
+            }
+
+            case OpCode::DRAW_TEXT: {
+                uint16_t str_idx = read_u16();
+                uint8_t  flags   = read_u8();
+                float    align   = pop();
+                uint32_t color   = f32_to_u32_bits(pop());
+                float    size    = pop();
+                float    y       = pop();
+                float    x       = pop();
+                emit_string_glyphs(prog.str_pool[str_idx], x, y, size, align,
+                                   color, flags, xform_stack[xsp].m,
+                                   cmds, cmd_count, MAX_CMDS);
+                break;
+            }
+
+            case OpCode::DRAW_BLIT: {
+                uint8_t  flags    = read_u8();
+                uint32_t tint     = f32_to_u32_bits(pop());
+                float    v1       = pop();
+                float    u1       = pop();
+                float    v0       = pop();
+                float    u0       = pop();
+                float    h        = pop();
+                float    w        = pop();
+                float    y        = pop();
+                float    x        = pop();
+                uint32_t asset_id = static_cast<uint32_t>(pop());
+                if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type       = static_cast<uint32_t>(PrimType::Blit);
+                c.flags      = flags | PRIM_HAS_FILL;
+                c.fill_color = tint;
+                c.asset_id   = asset_id;
+                std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                c.geom[0]    = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
+                c.params[0]  = u0; c.params[1] = v0; c.params[2] = u1; c.params[3] = v1;
+                break;
+            }
+
+            case OpCode::BEGIN_PATH: {
+                pb = PathBuilder{};
+                pb.active     = true;
+                pb.seg_offset = seg_count;
+                break;
+            }
+
+            case OpCode::PATH_MOVE_TO: {
+                float y = pop(), x = pop();
+                if (pb.active) {
+                    pb.sub_start_x = pb.cur_x = x;
+                    pb.sub_start_y = pb.cur_y = y;
+                    pb.has_point   = true;
+                    pb.include_pt(x, y);
+                }
+                break;
+            }
+
+            case OpCode::PATH_LINE_TO: {
+                float y = pop(), x = pop();
+                if (pb.active) {
+                    if (!pb.has_point) {
+                        pb.sub_start_x = pb.cur_x = x;
+                        pb.sub_start_y = pb.cur_y = y;
+                        pb.has_point   = true;
+                        pb.include_pt(x, y);
+                    } else {
+                        pb.add_line(segs, seg_count, MAX_SEGS, x, y);
+                    }
+                }
+                break;
+            }
+
+            case OpCode::PATH_QUAD_TO: {
+                float y = pop(), x = pop(), cy = pop(), cx = pop();
+                if (pb.active && pb.has_point) {
+                    pb.add_quad(segs, seg_count, MAX_SEGS, cx, cy, x, y);
+                }
+                break;
+            }
+
+            case OpCode::PATH_CUBIC_TO: {
+                float y = pop(), x = pop(), c2y = pop(), c2x = pop(), c1y = pop(), c1x = pop();
+                if (pb.active && pb.has_point) {
+                    // Midpoint quadratic spline approximation (2 quadratic Beziers per cubic)
+                    float p0x = pb.cur_x, p0y = pb.cur_y;
+                    float q1x = p0x + 0.75f * (c1x - p0x);
+                    float q1y = p0y + 0.75f * (c1y - p0y);
+                    float q2x = x   + 0.75f * (c2x - x);
+                    float q2y = y   + 0.75f * (c2y - y);
+                    float mx  = 0.5f * (q1x + q2x);
+                    float my  = 0.5f * (q1y + q2y);
+                    pb.add_quad(segs, seg_count, MAX_SEGS, q1x, q1y, mx, my);
+                    pb.add_quad(segs, seg_count, MAX_SEGS, q2x, q2y, x, y);
+                }
+                break;
+            }
+
+            case OpCode::PATH_CLOSE: {
+                if (pb.active && pb.has_point) {
+                    if (std::fabs(pb.cur_x - pb.sub_start_x) > 1e-4f ||
+                        std::fabs(pb.cur_y - pb.sub_start_y) > 1e-4f) {
+                        pb.add_line(segs, seg_count, MAX_SEGS, pb.sub_start_x, pb.sub_start_y);
+                    }
+                }
+                break;
+            }
+
+            case OpCode::END_PATH: {
+                uint8_t  flags    = read_u8();
+                float    stroke_w = pop();
+                uint32_t stroke   = f32_to_u32_bits(pop());
+                uint32_t fill     = f32_to_u32_bits(pop());
+
+                uint32_t count = seg_count - pb.seg_offset;
+                if (pb.active && count > 0) {
+                    if (cmd_count >= MAX_CMDS) { out_error = "Max DrawCmds exceeded"; return false; }
+                    DrawCmd& c = cmds[cmd_count++];
+                    std::memset(&c, 0, sizeof(DrawCmd));
+                    c.type         = static_cast<uint32_t>(PrimType::Path);
+                    c.flags        = flags;
+                    c.fill_color   = fill;
+                    c.stroke_color = stroke;
+                    std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                    c.feather      = 1.0f;
+                    c.geom[0]      = pb.min_x;
+                    c.geom[1]      = pb.min_y;
+                    c.geom[2]      = pb.max_x;
+                    c.geom[3]      = pb.max_y;
+                    c.params[0]    = float(pb.seg_offset);
+                    c.params[1]    = stroke_w;
+                    c.params[2]    = float(count);
+                }
+                pb.active = false;
+                break;
+            }
+
+            case OpCode::POST_OP: {
+                auto ptype = static_cast<PostOpType>(read_u8());
+                float p3 = pop(), p2 = pop(), p1 = pop(), p0 = pop();
+                uint32_t col = f32_to_u32_bits(pop());
+                if (post_count >= MAX_POST) { out_error = "Max PostPasses exceeded"; return false; }
+                PostPass& p = posts[post_count++];
+                std::memset(&p, 0, sizeof(PostPass));
+                p.op        = ptype;
+                p.color     = col;
+                p.params[0] = p0; p.params[1] = p1; p.params[2] = p2; p.params[3] = p3;
+                break;
+            }
+
+            case OpCode::CAPTION: {
+                uint16_t str_idx = read_u16();
+                float t1 = pop(), t0 = pop();
+                if (shot_time >= t0 && shot_time <= t1) {
+                    active_cap_str            = &prog.str_pool[str_idx];
+                    out_packet.active_caption = active_cap_str->c_str();
+                }
+                break;
+            }
+
+            case OpCode::HALT: {
+                ip = static_cast<uint32_t>(code_size);
+                break;
+            }
+        }
+    }
+
+    if (active_cap_str && !active_cap_str->empty() && layer_count < MAX_LAYERS && cmd_count + 2 < MAX_CMDS) {
+        LayerSlice& capL = layers[layer_count++];
+        std::memset(&capL, 0, sizeof(LayerSlice));
+        capL.name_hash  = fnv1a_hash("__caption_overlay");
+        capL.blend      = BlendMode::Normal;
+        capL.opacity    = 1.0f;
+        capL.cmd_offset = cmd_count;
+
+        const float text_size = std::max(20.0f, float(prog.height) * 0.032f);
+        const float box_w     = std::min(float(prog.width) * 0.86f,
+                                         float(active_cap_str->size()) * (text_size * 0.78f) + 48.0f);
+        const float box_h     = text_size + 26.0f;
+        const float box_x     = (float(prog.width) - box_w) * 0.5f;
+        const float box_y     = float(prog.height) - box_h - std::max(28.0f, float(prog.height) * 0.045f);
+
+        DrawCmd& bg = cmds[cmd_count++];
+        std::memset(&bg, 0, sizeof(DrawCmd));
+        bg.type       = static_cast<uint32_t>(PrimType::RoundedRect);
+        bg.flags      = PRIM_HAS_FILL | PRIM_SCREEN_SPACE;
+        bg.fill_color = pack_rgba(14, 16, 20, 210);
+        std::memcpy(bg.xform, id.m, sizeof(bg.xform));
+        bg.geom[0]    = box_x;
+        bg.geom[1]    = box_y;
+        bg.geom[2]    = box_w;
+        bg.geom[3]    = box_h;
+        bg.params[0]  = 10.0f;
+
+        emit_string_glyphs(*active_cap_str,
+                           float(prog.width) * 0.5f,
+                           box_y + (box_h - text_size) * 0.5f,
+                           text_size, 0.5f,
+                           pack_rgba(246, 243, 236, 255),
+                           PRIM_SCREEN_SPACE,
+                           id.m, cmds, cmd_count, MAX_CMDS);
+
+        capL.cmd_count = cmd_count - capL.cmd_offset;
+    }
+
+    out_packet.commands       = cmds;
+    out_packet.command_count  = cmd_count;
+    out_packet.path_segments  = segs;
+    out_packet.path_seg_count = seg_count;
+    out_packet.layers         = layers;
+    out_packet.layer_count    = layer_count;
+    out_packet.post_passes    = posts;
+    out_packet.post_count     = post_count;
+    return true;
+}
+
+} // namespace masl

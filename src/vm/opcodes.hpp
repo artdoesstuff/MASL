@@ -1,0 +1,122 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace masl {
+
+enum class OpCode : uint8_t {
+    // Constants & Memory
+    CONST_F32 = 0,   // [u16 pool_idx] -> push f32
+    CONST_U32,       // [u16 pool_idx] -> push u32 (bitcast to stack slot)
+    LOAD_LOCAL,      // [u8 slot]      -> push locals[slot]
+    STORE_LOCAL,     // [u8 slot]      -> pop -> locals[slot]
+    LOAD_TIME,       // []             -> push global time_sec
+    LOAD_FRAME,      // []             -> push float(frame_index)
+    LOAD_SHOT_TIME,  // []             -> push time relative to active shot
+    LOAD_SHOT_DUR,   // []             -> push active shot duration
+
+    // Arithmetic & Math
+    ADD, SUB, MUL, DIV, MOD,
+    NEG, ABS, SIN, COS, MIN, MAX, CLAMP, FLOOR, SMOOTHSTEP,
+
+    // Comparisons
+    CMP_LT, CMP_LE, CMP_GT, CMP_GE, CMP_EQ, CMP_NE,
+
+    // Control Flow & Rigs
+    JMP,             // [i16 rel_offset]
+    JMP_IF_FALSE,    // [i16 rel_offset] -> pop cond
+    LOOP,            // [i16 neg_offset] -> decrements fuel watchdog
+    CALL_RIG,        // [u16 rig_idx, u8 arg_count]
+    RET_RIG,         // []
+
+    // Animation & Transforms
+    TWEEN,           // [u8 ease_id] -> pops (start, end, t0, t1), pushes eased val
+    PUSH_XFORM,      // []
+    POP_XFORM,       // []
+    TRANSLATE,       // [] -> pops (x, y)
+    ROTATE,          // [] -> pops (deg)
+    SCALE,           // [] -> pops (sx, sy)
+
+    // Scene, Layers & Primitives
+    SET_CAMERA,      // [] -> pops (zoom, pan_x, pan_y)
+    BEGIN_LAYER,     // [u16 str_idx, u8 blend_mode] -> pops (opacity)
+    END_LAYER,       // []
+    CLEAR_LAYER,     // [] -> pops (rgba_u32)
+
+    DRAW_RECT,         // [u8 flags] -> pops (x, y, w, h, fill, stroke, stroke_w)
+    DRAW_ROUNDED_RECT, // [u8 flags] -> pops (x, y, w, h, r, fill, stroke, stroke_w)
+    DRAW_CIRCLE,       // [u8 flags] -> pops (cx, cy, r, fill, stroke, stroke_w)
+    DRAW_LINE,         // [u8 flags] -> pops (x0, y0, x1, y1, width, color)
+    DRAW_TEXT,         // [u16 str_idx, u8 flags] -> pops (x, y, size, color, align)
+    DRAW_BLIT,         // [u8 flags] -> pops (asset_id, x, y, w, h, u0, v0, u1, v1, tint)
+
+    // Vector Paths (polygons & quadratic/cubic Beziers)
+    BEGIN_PATH,        // []
+    PATH_MOVE_TO,      // [] -> pops (x, y)
+    PATH_LINE_TO,      // [] -> pops (x, y)
+    PATH_QUAD_TO,      // [] -> pops (cx, cy, x, y)
+    PATH_CUBIC_TO,     // [] -> pops (c1x, c1y, c2x, c2y, x, y)
+    PATH_CLOSE,        // []
+    END_PATH,          // [u8 flags] -> pops (fill, stroke, stroke_w)
+
+    // Post-Processing & Captions
+    POST_OP,         // [u8 post_op_type] -> pops (color_u32, p0, p1, p2, p3)
+    CAPTION,         // [u16 str_idx] -> pops (t0, t1)
+
+    HALT
+};
+
+enum class EaseType : uint8_t {
+    Linear = 0,
+    SineIn, SineOut, SineInOut,
+    QuadIn, QuadOut, QuadInOut,
+    CubicIn, CubicOut, CubicInOut,
+    QuintIn, QuintOut, QuintInOut
+};
+
+struct RigDef {
+    std::string name;
+    uint32_t    code_offset;
+    uint8_t     param_count;
+    uint8_t     local_count;
+};
+
+struct ShotDef {
+    std::string name;
+    float       start_sec;
+    float       duration_sec;
+    uint32_t    code_offset;
+    uint8_t     local_count;
+};
+
+struct AssetDef {
+    std::string name;
+    uint32_t    slot_id;
+    std::string file_path; // Empty if supplied directly by host via masl_gl_upload_image_rgba
+};
+
+struct CompiledProgram {
+    uint32_t width  = 1920;
+    uint32_t height = 1080;
+    float    fps    = 60.0f;
+
+    std::vector<uint8_t>     code;
+    std::vector<float>       f32_pool;
+    std::vector<uint32_t>    u32_pool;
+    std::vector<std::string> str_pool;
+
+    std::vector<AssetDef>    assets;
+    std::vector<RigDef>      rigs;
+    std::vector<ShotDef>     shots;
+
+    float total_duration() const noexcept {
+        if (shots.empty()) return 0.0f;
+        const auto& last = shots.back();
+        return last.start_sec + last.duration_sec;
+    }
+};
+
+} // namespace masl

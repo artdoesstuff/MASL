@@ -1,0 +1,61 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct masl_engine masl_engine_t;
+typedef struct masl_gl_renderer masl_gl_renderer_t;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    float    fps;
+    float    total_duration_sec;
+    uint32_t shot_count;
+    uint32_t asset_count;
+} masl_info_t;
+
+// Core Engine Lifecycle & Compilation
+masl_engine_t* masl_create(size_t frame_arena_bytes);
+void           masl_destroy(masl_engine_t* engine);
+
+bool           masl_compile(masl_engine_t* engine, const char* source, size_t length);
+const char*    masl_get_error(const masl_engine_t* engine);
+masl_info_t    masl_get_info(const masl_engine_t* engine);
+
+// Evaluates bytecode at `time_sec` (zero heap allocations).
+const void*    masl_eval_frame(masl_engine_t* engine, float time_sec);
+const char*    masl_get_active_caption(const masl_engine_t* engine);
+
+// Default OpenGL 3.3+ Backend (requires active GL context in host app)
+masl_gl_renderer_t* masl_gl_create(uint32_t width, uint32_t height);
+void                masl_gl_resize(masl_gl_renderer_t* gl, uint32_t width, uint32_t height);
+
+// Upload raw RGBA8 pixels into an asset slot (for host-managed buffers/images)
+bool                masl_gl_upload_image_rgba(masl_gl_renderer_t* gl,
+                                              uint32_t asset_id,
+                                              uint32_t width,
+                                              uint32_t height,
+                                              const uint8_t* rgba_pixels);
+
+// Load an uncompressed/RLE .tga or binary P6 .ppm image from disk into an asset slot
+bool                masl_gl_load_image_file(masl_gl_renderer_t* gl,
+                                            uint32_t asset_id,
+                                            const char* file_path);
+
+// Automatically loads all file-backed `assets { ... }` declared in the compiled script
+void                masl_gl_sync_assets(masl_gl_renderer_t* gl, const masl_engine_t* engine);
+
+void                masl_gl_render(masl_gl_renderer_t* gl, const void* frame_packet);
+void                masl_gl_blit_to_screen(masl_gl_renderer_t* gl, uint32_t window_w, uint32_t window_h);
+uint32_t            masl_gl_get_output_texture(const masl_gl_renderer_t* gl);
+void                masl_gl_destroy(masl_gl_renderer_t* gl);
+
+#ifdef __cplusplus
+}
+#endif
