@@ -40,14 +40,17 @@ private:
 };
 
 enum class PrimType : uint32_t {
-    Rect        = 1,
-    RoundedRect = 2,
-    Circle      = 3,
-    Line        = 4,
-    Glyph       = 5,
-    Blit        = 6,
-    Path        = 7,
-    Noise       = 8
+    Rect         = 1,
+    RoundedRect  = 2,
+    Circle       = 3,
+    Line         = 4,
+    Glyph        = 5,
+    Blit         = 6,
+    Path         = 7,
+    Noise        = 8,
+    BeginClip    = 9,
+    EndClipShape = 10,
+    EndClip      = 11
 };
 
 enum PrimFlags : uint32_t {
@@ -57,7 +60,10 @@ enum PrimFlags : uint32_t {
     PRIM_SCREEN_SPACE = 1 << 2,
     PRIM_GRADIENT_V   = 1 << 3,
     PRIM_EXP_FALLOFF  = 1 << 4,
-    PRIM_MOON_SURFACE = 1 << 5
+    PRIM_MOON_SURFACE = 1 << 5,
+    PRIM_HAS_TRIM     = 1 << 6,
+    PRIM_GRADIENT_R   = 1 << 7,
+    PRIM_HAS_DASH     = 1 << 8
 };
 
 constexpr uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noexcept {
@@ -67,24 +73,26 @@ constexpr uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) n
 struct alignas(16) DrawCmd {
     uint32_t type;         // PrimType
     uint32_t flags;        // PrimFlags bitmask
-    uint32_t fill_color;   // Packed RGBA8 (or tint for Blit)
-    uint32_t stroke_color; // Packed RGBA8
+    uint32_t fill_color;   // Packed RGBA8 (or tint for Blit, or gradient start)
+    uint32_t stroke_color; // Packed RGBA8 (or gradient end)
 
     float    xform[6];     // Resolved 2x3 affine world transform: [a, b, c, d, tx, ty]
-    uint32_t asset_id;     // Texture asset slot (for Blit)
+    uint32_t asset_id;     // Texture asset slot (Blit) or packed (trim_start_u16 | trim_end_u16<<16)
     float    feather;      // Anti-aliasing width in px
 
     // Geometry:
-    //   Rect/RoundedRect/Glyph/Blit: [x, y, w, h]
+    //   Rect/RoundedRect/Glyph/Blit/Noise: [x, y, w, h]
     //   Circle: [cx, cy, r, r]
     //   Line: [x0, y0, x1, y1]
     //   Path: [bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y]
     float    geom[4];
 
     // Parameters:
-    //   Rect/RoundedRect/Circle/Line: [corner_radius, stroke_width, 0, 0]
+    //   Rect/RoundedRect: [grad_pow_or_r, stroke_width, grad_angle_rad, corner_r]
+    //   Circle: [r, stroke_width, aux, tex_or_packed_dash]
+    //   Line: [0, stroke_width, 0, packed_dash]
     //   Glyph/Blit: [u0, v0, u1, v1]
-    //   Path: [float(seg_offset), stroke_width, float(seg_count), 0]
+    //   Path: [float(seg_offset), stroke_width, float(seg_count), packed_dash]
     float    params[4];
 };
 
@@ -97,7 +105,7 @@ struct alignas(16) PathSeg {
     float p1x, p1y; // Quadratic Bezier control point (unused when is_quad == 0)
     float p2x, p2y; // End point
     float is_quad;  // 0.0 = line segment (p0 -> p2), 1.0 = quadratic Bezier (p0, p1, p2)
-    float pad;
+    float pad;      // Cumulative arc length at end of this segment
 };
 
 static_assert(sizeof(PathSeg) == 32, "PathSeg must remain 32 bytes");
@@ -131,7 +139,10 @@ struct LayerSlice {
     float          dissolve;
     float          sway_px;
     float          flutter_time;
+    float          offset_x;
     LayerShadeMode shade_mode;
+    bool           cache_static;
+    uint64_t       cache_key;
 };
 
 enum class PostOpType : uint32_t {

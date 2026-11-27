@@ -53,6 +53,7 @@ endif()
 
 option(MASL_BUILD_PLAYER "Build the GLFW live-reload player" ON)
 option(MASL_BUILD_TOOLS  "Build the headless CLI exporter"   ON)
+option(MASL_BUILD_TESTS  "Build VM and golden-frame tests"   ON)
 
 if(MASL_BUILD_PLAYER OR MASL_BUILD_TOOLS)
     find_package(glfw3 3.3 QUIET)
@@ -78,4 +79,25 @@ endif()
 if(MASL_BUILD_TOOLS)
     add_executable(masl_export tools/masl_export.cpp)
     target_link_libraries(masl_export PRIVATE melovio glfw)
+endif()
+
+if(MASL_BUILD_TESTS)
+    enable_testing()
+    add_executable(masl_vm_tests tests/test_vm.cpp)
+    target_link_libraries(masl_vm_tests PRIVATE melovio)
+    target_include_directories(masl_vm_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME masl_vm_tests
+             COMMAND masl_vm_tests
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+    if(MASL_BUILD_TOOLS)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_FOUND)
+            add_test(NAME masl_golden_render_tests
+                     COMMAND ${Python3_EXECUTABLE}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_golden_tests.py
+                             --exporter $<TARGET_FILE:masl_export>
+                     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+        endif()
+    endif()
 endif()

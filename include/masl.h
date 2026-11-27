@@ -24,6 +24,10 @@ typedef struct {
 masl_engine_t* masl_create(size_t frame_arena_bytes);
 void           masl_destroy(masl_engine_t* engine);
 
+// Pre-compile template variable overrides (--var name=value)
+void           masl_clear_vars(masl_engine_t* engine);
+bool           masl_set_var(masl_engine_t* engine, const char* name, const char* value);
+
 bool           masl_compile(masl_engine_t* engine, const char* source, size_t length);
 bool           masl_compile_with_path(masl_engine_t* engine,
                                       const char* source,
@@ -32,7 +36,7 @@ bool           masl_compile_with_path(masl_engine_t* engine,
 const char*    masl_get_error(const masl_engine_t* engine);
 masl_info_t    masl_get_info(const masl_engine_t* engine);
 
-// Resolved file paths imported during compilation
+// Resolved file paths imported or loaded (CSV/JSON) during compilation
 uint32_t       masl_get_import_count(const masl_engine_t* engine);
 const char*    masl_get_import_path(const masl_engine_t* engine, uint32_t index);
 
@@ -93,6 +97,7 @@ void                masl_gl_sync_assets(masl_gl_renderer_t* gl, const masl_engin
 
 void                masl_gl_render(masl_gl_renderer_t* gl, const void* frame_packet);
 void                masl_gl_blit_to_screen(masl_gl_renderer_t* gl, uint32_t window_w, uint32_t window_h);
+bool                masl_gl_readback_rgba(masl_gl_renderer_t* gl, uint8_t* out_top_down_rgba);
 uint32_t            masl_gl_get_output_texture(const masl_gl_renderer_t* gl);
 void                masl_gl_destroy(masl_gl_renderer_t* gl);
 

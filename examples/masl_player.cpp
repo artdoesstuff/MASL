@@ -468,9 +468,20 @@ void cursor_pos_callback(GLFWwindow* win, double mx, double my) {
 } // namespace
 
 int main(int argc, char** argv) {
-    fs::path script_path = (argc > 1) ? argv[1] : "examples/showcase.masl";
-
+    fs::path script_path = "examples/showcase.masl";
     masl_engine_t* engine = masl_create(8 * 1024 * 1024);
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--var" && i + 1 < argc) {
+            std::string kv = argv[++i];
+            auto eq = kv.find('=');
+            if (eq != std::string::npos && eq > 0) {
+                masl_set_var(engine, kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str());
+            }
+        } else if (!arg.empty() && arg[0] != '-') {
+            script_path = arg;
+        }
+    }
     WatchSet watch{};
     if (!reload_script(engine, nullptr, nullptr, &watch, 0.0, script_path)) {
         masl_destroy(engine);

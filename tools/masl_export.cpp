@@ -14,6 +14,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -25,9 +26,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// -----------------------------------------------------------------------------
-// Minimal, zero-dependency PNG writer (uncompressed DEFLATE blocks + CRC32/Adler32)
-// -----------------------------------------------------------------------------
 uint32_t png_crc32(const uint8_t* data, size_t len) {
     static uint32_t table[256];
     static bool initialized = false;
@@ -96,15 +94,15 @@ bool write_rgba_png(const fs::path& path,
     std::vector<uint8_t> raw_stream;
     raw_stream.reserve(raw_len);
     for (uint32_t y = 0; y < height; ++y) {
-        raw_stream.push_back(0x00); // Filter type 0 (None)
+        raw_stream.push_back(0x00);
         const uint8_t* row = top_down_rgba + static_cast<size_t>(y) * row_bytes;
         raw_stream.insert(raw_stream.end(), row, row + row_bytes);
     }
 
     std::vector<uint8_t> zlib_stream;
     zlib_stream.reserve(raw_len + (raw_len / 65535 + 2) * 5 + 8);
-    zlib_stream.push_back(0x78); // CMF: DEFLATE, 32K window
-    zlib_stream.push_back(0x01); // FLG: Fastest / no preset dict
+    zlib_stream.push_back(0x78);
+    zlib_stream.push_back(0x01);
 
     size_t offset = 0;
     while (offset < raw_stream.size()) {
@@ -131,11 +129,11 @@ bool write_rgba_png(const fs::path& path,
     ihdr.reserve(13);
     push_be32(ihdr, width);
     push_be32(ihdr, height);
-    ihdr.push_back(8); // Bit depth
-    ihdr.push_back(6); // Color type: RGBA
-    ihdr.push_back(0); // Compression method
-    ihdr.push_back(0); // Filter method
-    ihdr.push_back(0); // Interlace method
+    ihdr.push_back(8);
+    ihdr.push_back(6);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
     append_png_chunk(png, "IHDR", ihdr.data(), ihdr.size());
     append_png_chunk(png, "IDAT", zlib_stream.data(), zlib_stream.size());
     append_png_chunk(png, "IEND", nullptr, 0);
@@ -147,9 +145,6 @@ bool write_rgba_png(const fs::path& path,
     return out.good();
 }
 
-// -----------------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------------
 std::string read_text_file(const fs::path& path) {
     std::ifstream f(path);
     if (!f) return {};
@@ -180,16 +175,17 @@ enum class ExportMode {
 };
 
 struct ExportOptions {
-    fs::path   script_path;
-    ExportMode mode         = ExportMode::PngSequence;
-    fs::path   png_dir      = "out_frames";
-    fs::path   mp4_path     = "output.mp4";
-    std::string ffmpeg_bin  = "ffmpeg";
-    uint32_t   width        = 0; // 0 = use script canvas width
-    uint32_t   height       = 0; // 0 = use script canvas height
-    float      fps          = 0.0f; // 0 = use script fps
-    float      start_sec    = 0.0f;
-    float      duration_sec = -1.0f; // negative = full script duration
+    fs::path    script_path;
+    ExportMode  mode         = ExportMode::PngSequence;
+    fs::path    png_dir      = "out_frames";
+    fs::path    mp4_path     = "output.mp4";
+    std::string ffmpeg_bin   = "ffmpeg";
+    uint32_t    width        = 0;
+    uint32_t    height       = 0;
+    float       fps          = 0.0f;
+    float       start_sec    = 0.0f;
+    float       duration_sec = -1.0f;
+    std::vector<std::pair<std::string, std::string>> vars;
 };
 
 void print_usage(const char* argv0) {
@@ -199,13 +195,14 @@ void print_usage(const char* argv0) {
         "  --png-dir <dir>       Render PNG frame sequence (default: ./out_frames)\n"
         "  --mp4 <file.mp4>      Pipe raw RGBA frames directly to FFmpeg (H.264 yuv420p)\n"
         "  --raw-stdout          Write raw top-down RGBA8 frames to stdout\n\n"
-        "Render Options:\n"
+        "Render & Template Options:\n"
         "  --width <px>          Override output width\n"
         "  --height <px>         Override output height\n"
         "  --fps <rate>          Override framerate\n"
         "  --start <sec>         Start timestamp in seconds (default: 0.0)\n"
         "  --duration <sec>      Duration to render in seconds (default: full timeline)\n"
-        "  --ffmpeg-bin <path>   Path to ffmpeg executable (default: ffmpeg)\n",
+        "  --ffmpeg-bin <path>   Path to ffmpeg executable (default: ffmpeg)\n"
+        "  --var key=value       Override template variable (repeatable)\n",
         argv0);
 }
 
@@ -239,6 +236,14 @@ bool parse_args(int argc, char** argv, ExportOptions& opts) {
             opts.duration_sec = std::strtof(argv[++i], nullptr);
         } else if (arg == "--ffmpeg-bin" && i + 1 < argc) {
             opts.ffmpeg_bin = argv[++i];
+        } else if (arg == "--var" && i + 1 < argc) {
+            std::string kv = argv[++i];
+            auto eq = kv.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                std::fprintf(stderr, "Invalid --var format (expected key=value): %s\n", kv.c_str());
+                return false;
+            }
+            opts.vars.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
         } else if (!arg.empty() && arg[0] != '-') {
             opts.script_path = arg;
         } else {
@@ -266,6 +271,10 @@ int main(int argc, char** argv) {
     }
 
     masl_engine_t* engine = masl_create(8 * 1024 * 1024);
+    for (const auto& kv : opts.vars) {
+        masl_set_var(engine, kv.first.c_str(), kv.second.c_str());
+    }
+
     std::string script_path_str = opts.script_path.string();
     if (!masl_compile_with_path(engine, src.data(), src.size(), script_path_str.c_str())) {
         std::fprintf(stderr, "[masl_export] Compile error: %s\n", masl_get_error(engine));
@@ -290,7 +299,6 @@ int main(int argc, char** argv) {
     const uint32_t frame_count = std::max<uint32_t>(
         1u, static_cast<uint32_t>(std::ceil(total_d * out_fps - 1e-6f)));
 
-    // Initialize hidden OpenGL 3.3 Core context
     if (!glfwInit()) {
         std::fprintf(stderr, "[masl_export] Failed to initialize GLFW.\n");
         masl_destroy(engine);
@@ -371,13 +379,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[masl_export] Rendering %u frames (%ux%u @ %.2f fps)...\n",
                  frame_count, out_w, out_h, out_fps);
 
-    const size_t row_bytes   = static_cast<size_t>(out_w) * 4;
-    const size_t frame_bytes = row_bytes * static_cast<size_t>(out_h);
-    std::vector<uint8_t> gl_bottom_up(frame_bytes);
+    const size_t frame_bytes = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
     std::vector<uint8_t> top_down(frame_bytes);
-
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    const GLuint out_tex = static_cast<GLuint>(masl_gl_get_output_texture(gl));
 
     bool ok = true;
     for (uint32_t f = 0; f < frame_count; ++f) {
@@ -391,16 +394,10 @@ int main(int argc, char** argv) {
         }
 
         masl_gl_render(gl, packet);
-        glFinish();
-
-        glBindTexture(GL_TEXTURE_2D, out_tex);
-        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, gl_bottom_up.data());
-
-        // Flip OpenGL bottom-up scanlines to standard top-down raster order
-        for (uint32_t y = 0; y < out_h; ++y) {
-            const uint8_t* src_row = gl_bottom_up.data() + static_cast<size_t>(out_h - 1 - y) * row_bytes;
-            uint8_t*       dst_row = top_down.data() + static_cast<size_t>(y) * row_bytes;
-            std::memcpy(dst_row, src_row, row_bytes);
+        if (!masl_gl_readback_rgba(gl, top_down.data())) {
+            std::fprintf(stderr, "\n[masl_export] Readback failed at frame %u\n", f);
+            ok = false;
+            break;
         }
 
         if (opts.mode == ExportMode::PngSequence) {

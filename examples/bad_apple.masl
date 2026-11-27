@@ -1,4 +1,4 @@
-// 1:1 MASL recreation of bad_apple_mv.py
+// 1:1 MASL recreation of bad_apple_mv.py (GPU-accelerated with static layer caching)
 // Everything scales cleanly from a 640x480 reference frame via U = height / 480.0.
 // Uncomment the line below if your audio file is placed alongside the script:
 // audio "bad_apple_orchestral_cinematic_remix.mp3"
@@ -15,7 +15,6 @@ palette {
   petal_nr:  #FFFFFF
 }
 
-// Exact parabolic lens petal matching lens(cx, cy, ang, L, w) in bad_apple_mv.py
 rig LensPetal(cx, cy, ang_rad, L, w, col) {
   translate(cx, cy)
   rotate(ang_rad * 57.2957795)
@@ -29,8 +28,6 @@ rig LensPetal(cx, cy, ang_rad, L, w, col) {
   }
 }
 
-// Recursive branch + tapered polygon + tip cap + mid-branch/cluster leaves
-// Topology & constants mirror build_tree(seed=11) in bad_apple_mv.py
 rig TreeBranch(x, y, ang, len, wid, dep, U, ox, seed) {
   let x2 = x + sin(ang) * len
   let y2 = y - cos(ang) * len
@@ -68,16 +65,16 @@ rig TreeBranch(x, y, ang, len, wid, dep, U, ox, seed) {
       if hash(seed, 69) < 0.75 { skip_moon = 1 }
     }
     if skip_moon == 0 {
-    let cr = (15.0 + 12.0 * hash(seed, 70)) * U
-    circle(x2, y2, r: cr, fill: white)
-    let nleaves = floor((cr / U) * 0.9)
-    for k in 0..nleaves {
-      let a = hash(seed + k * 17, 80) * 2.0 * pi
-      let d = cr * (0.75 + 0.45 * hash(seed + k * 23, 81))
-      let lL = (6.0 + 6.0 * hash(seed + k * 29, 82)) * U
-      let la = a + (-0.6 + 1.2 * hash(seed + k * 31, 83))
-      LensPetal(x2 + cos(a) * d, y2 + sin(a) * d, la, lL, lL * 0.27, white)
-    }
+      let cr = (15.0 + 12.0 * hash(seed, 70)) * U
+      circle(x2, y2, r: cr, fill: white)
+      let nleaves = floor((cr / U) * 0.9)
+      for k in 0..nleaves {
+        let a = hash(seed + k * 17, 80) * 2.0 * pi
+        let d = cr * (0.75 + 0.45 * hash(seed + k * 23, 81))
+        let lL = (6.0 + 6.0 * hash(seed + k * 29, 82)) * U
+        let la = a + (-0.6 + 1.2 * hash(seed + k * 31, 83))
+        LensPetal(x2 + cos(a) * d, y2 + sin(a) * d, la, lL, lL * 0.27, white)
+      }
     }
   } else {
     if dep == 6 {
@@ -124,8 +121,8 @@ shot "bad_apple_mv" (228.0s) {
 
   let cam = U * (26.0 * sin(2.0 * pi * time / 22.0) + 9.0 * sin(2.0 * pi * time / 7.3 + 0.8))
 
-  // ---- Sky: vertical gradient (0.015 + 0.075*(Y/H)^1.5) + slow drifting mist
-  layer sky {
+  // ---- Static cached sky gradient + slow drifting mist
+  layer sky(cache: true) {
     gradient_rect(0, 0, width, height, top: sky_top, bottom: sky_bot, power: 1.5)
   }
 
@@ -138,7 +135,7 @@ shot "bad_apple_mv" (228.0s) {
          color: with_alpha(white, 0.07))
   }
 
-  // ---- Stars (fixed field, far parallax, slow twinkle, bright halos)
+  // ---- Stars
   let sv = smoothstep(1.0, 9.0, time) * (1.0 - smoothstep(214.0, 226.0, time))
   if sv > 0.001 {
     layer stars(blend: add, opacity: sv) {
@@ -159,7 +156,7 @@ shot "bad_apple_mv" (228.0s) {
     }
   }
 
-  // ---- Moon: 3-scale additive exponential glow + limb-darkened textured disc
+  // ---- Moon
   let mx   = MOON_X - 0.08 * cam
   let rise = smoothstep(3.0, 24.0, time)
   let my   = (height + 30.0 * U) * (1.0 - rise) + MOON_Y * rise
@@ -176,9 +173,9 @@ shot "bad_apple_mv" (228.0s) {
     }
   }
 
-  // ---- Far petals (layer 0: PET_VAL=0.40, PET_BLUR=0.9*U, cam=0.12)
-  let pet_cyc   = height + 24.0 * U
-  let pet_wrap  = width + 40.0 * U
+  // ---- Far petals
+  let pet_cyc    = height + 24.0 * U
+  let pet_wrap   = width + 40.0 * U
   let pet_shrink = 1.0 - smoothstep(218.0, 228.0, time)
 
   layer far_petals(blur: 0.9 * U) {
@@ -218,7 +215,7 @@ shot "bad_apple_mv" (228.0s) {
     }
   }
 
-  // ---- Tree (mid) and Hill (near): rim-light shading, parallax, sway/flutter, noise dissolve
+  // ---- Cached Tree and Hill with live parallax offset_x, sway, flutter, dissolve
   let vis = smoothstep(16.0, 23.0, time) * (1.0 - smoothstep(214.0, 226.0, time))
   if vis > 0.001 {
     layer ground_haze(blend: add, opacity: vis) {
@@ -229,27 +226,24 @@ shot "bad_apple_mv" (228.0s) {
     let amp  = (2.5 + 8.0 * 0.7) * U
     let sway = amp * (0.6 * sin(2.0 * pi * time / 5.3) + 0.4 * sin(2.0 * pi * time / 2.9 + 1.0))
 
-    layer tree(opacity: 1.0, dissolve: vis, sway: sway, flutter: time, shade: tree_rim) {
-      let base_x = OX + 0.36 * 640.0 * U - cam * 0.45
-      TreeBranch(base_x, 1.03 * height, 0.04, 0.215 * height, 0.075 * 640.0 * U, 0, U, OX - cam * 0.45, 11.0)
+    layer tree(cache: true, offset_x: -cam * 0.45, opacity: 1.0, dissolve: vis, sway: sway, flutter: time, shade: tree_rim) {
+      TreeBranch(OX + 0.36 * 640.0 * U, 1.03 * height, 0.04, 0.215 * height, 0.075 * 640.0 * U, 0, U, OX, 11.0)
     }
 
-    layer hill(opacity: 1.0, dissolve: vis, shade: hill_rim) {
+    layer hill(cache: true, offset_x: -cam * 0.75, opacity: 1.0, dissolve: vis, shade: hill_rim) {
       let pad = 64.0 * U
       let ww  = width + 2.0 * pad
       let rx  = 0.7 * ww
       let ry  = 0.2975 * height
-      let hx  = width * 0.5 - cam * 0.75
-      let hy  = 1.2025 * height
       group {
-        translate(hx, hy)
+        translate(width * 0.5, 1.2025 * height)
         scale(rx / ry, 1.0)
         circle(0, 0, r: ry, fill: white)
       }
     }
   }
 
-  // ---- Mid petals (layer 1: PET_VAL=0.85, PET_BLUR=0.5*U, cam=0.45)
+  // ---- Mid petals
   layer mid_petals(blur: 0.5 * U) {
     for i in 0..NPET {
       let sel = hash(i, 900)
@@ -290,7 +284,7 @@ shot "bad_apple_mv" (228.0s) {
     }
   }
 
-  // ---- Near petals (layer 2: PET_VAL=1.0, PET_BLUR=1.3*U, cam=1.35)
+  // ---- Near petals
   layer near_petals(blur: 1.3 * U) {
     for i in 0..NPET {
       if hash(i, 900) >= 0.80 {
@@ -328,9 +322,8 @@ shot "bad_apple_mv" (228.0s) {
     }
   }
 
-  // ---- Post: two-scale bloom, vignette, S-curve contrast, 480p-scaled grain
   post {
-    bloom(0.62, 1.0)
+    bloom(0.62, 0.90)
     vignette(0.55, 2.2)
     contrast(0.35)
     grain(0.055, seed: frame)

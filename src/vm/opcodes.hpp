@@ -9,20 +9,22 @@ namespace masl {
 
 enum class OpCode : uint8_t {
     // Constants & Memory
-    CONST_F32 = 0,   // [u16 pool_idx] -> push f32
-    CONST_U32,       // [u16 pool_idx] -> push u32 (bitcast to stack slot)
-    LOAD_LOCAL,      // [u8 slot]      -> push locals[slot]
-    STORE_LOCAL,     // [u8 slot]      -> pop -> locals[slot]
-    LOAD_TIME,       // []             -> push global time_sec
-    LOAD_FRAME,      // []             -> push float(frame_index)
-    LOAD_SHOT_TIME,  // []             -> push time relative to active shot
-    LOAD_SHOT_DUR,   // []             -> push active shot duration
-    LOAD_AUDIO_LEVEL,// []             -> push audio_level [0..1]
-    LOAD_AUDIO_BASS, // []             -> push bass [0..1]
+    CONST_F32 = 0,    // [u16 pool_idx] -> push f32
+    CONST_U32,        // [u16 pool_idx] -> push u32 (bitcast to stack slot)
+    LOAD_LOCAL,       // [u8 slot]      -> push locals[slot]
+    STORE_LOCAL,      // [u8 slot]      -> pop -> locals[slot]
+    LOAD_TIME,        // []             -> push global time_sec
+    LOAD_FRAME,       // []             -> push float(frame_index)
+    LOAD_SHOT_TIME,   // []             -> push time relative to active shot
+    LOAD_SHOT_DUR,    // []             -> push active shot duration
+    LOAD_AUDIO_LEVEL, // []             -> push audio_level [0..1]
+    LOAD_AUDIO_BASS,  // []             -> push bass [0..1]
+    LOAD_ARRAY_ELEM,  // [u16 arr_idx]  -> pops index, pushes arrays[arr_idx][i]
 
     // Arithmetic & Math
     ADD, SUB, MUL, DIV, MOD,
     NEG, ABS, SIN, COS, SQRT, POW, EXP, MIN, MAX, CLAMP, FLOOR, SMOOTHSTEP, HASH2,
+    NOISE2, NOISE3, RAND1,
     PACK_RGBA, SCALE_ALPHA, MIX_COLOR,
 
     // Comparisons
@@ -44,16 +46,19 @@ enum class OpCode : uint8_t {
     ROTATE,          // [] -> pops (deg)
     SCALE,           // [] -> pops (sx, sy)
 
-    // Scene, Layers & Primitives
+    // Scene, Layers & Clipping
     SET_CAMERA,      // [] -> pops (zoom, pan_x, pan_y)
-    BEGIN_LAYER,     // [u16 str_idx, u8 blend_mode, u8 shade_mode] -> pops (opacity, blur, dissolve, sway, flutter)
+    BEGIN_LAYER,     // [u16 str_idx, u8 blend_mode, u8 shade_mode, u8 cache_flag] -> pops (opacity, blur, dissolve, sway, flutter, offset_x)
     END_LAYER,       // []
     CLEAR_LAYER,     // [] -> pops (rgba_u32)
+    BEGIN_CLIP,      // []
+    END_CLIP_SHAPE,  // []
+    END_CLIP,        // []
 
-    DRAW_RECT,         // [u8 flags] -> pops (x, y, w, h, fill, stroke, stroke_w)
-    DRAW_ROUNDED_RECT, // [u8 flags] -> pops (x, y, w, h, r, fill, stroke, stroke_w)
-    DRAW_CIRCLE,       // [u8 flags] -> pops (cx, cy, r, fill, stroke, stroke_w)
-    DRAW_LINE,         // [u8 flags] -> pops (x0, y0, x1, y1, width, color)
+    DRAW_RECT,         // [u8 flags] -> pops (x, y, w, h, fill, stroke, stroke_w, feather, grad_pow, grad_angle, corner_r)
+    DRAW_ROUNDED_RECT, // [u8 flags] -> pops (x, y, w, h, r, fill, stroke, stroke_w, feather)
+    DRAW_CIRCLE,       // [u16 flags_u16] -> pops (cx, cy, r, fill, stroke, stroke_w, feather, aux, tex, trim0, trim1, dash, gap, dash_off)
+    DRAW_LINE,         // [u16 flags_u16] -> pops (x0, y0, x1, y1, width, color, feather, trim0, trim1, dash, gap, dash_off)
     DRAW_TEXT,         // [u16 str_idx, u8 flags] -> pops (x, y, size, color, align)
     DRAW_TEXT_FMT,     // [u16 tmpl_idx, u8 flags] -> pops (x, y, expr_0..expr_{k-1}, size, color, align)
     DRAW_BLIT,         // [u8 flags] -> pops (asset_id, x, y, w, h, u0, v0, u1, v1, tint)
@@ -66,7 +71,7 @@ enum class OpCode : uint8_t {
     PATH_QUAD_TO,      // [] -> pops (cx, cy, x, y)
     PATH_CUBIC_TO,     // [] -> pops (c1x, c1y, c2x, c2y, x, y)
     PATH_CLOSE,        // []
-    END_PATH,          // [u8 flags] -> pops (fill, stroke, stroke_w)
+    END_PATH,          // [u16 flags_u16] -> pops (fill, stroke, stroke_w, feather, trim0, trim1, dash, gap, dash_off)
 
     // Post-Processing & Captions
     POST_OP,         // [u8 post_op_type] -> pops (color_u32, p0, p1, p2, p3)
@@ -149,21 +154,23 @@ struct TextTemplate {
 };
 
 struct CompiledProgram {
-    uint32_t width  = 1920;
-    uint32_t height = 1080;
-    float    fps    = 60.0f;
+    uint32_t width      = 1920;
+    uint32_t height     = 1080;
+    float    fps        = 60.0f;
+    uint64_t compile_id = 1;
 
-    std::vector<uint8_t>      code;
-    std::vector<float>        f32_pool;
-    std::vector<uint32_t>     u32_pool;
-    std::vector<std::string>  str_pool;
-    std::vector<TextTemplate> text_templates;
+    std::vector<uint8_t>            code;
+    std::vector<float>              f32_pool;
+    std::vector<uint32_t>           u32_pool;
+    std::vector<std::string>        str_pool;
+    std::vector<TextTemplate>       text_templates;
+    std::vector<std::vector<float>> arrays;
 
-    std::vector<AssetDef>     assets;
-    std::vector<RigDef>       rigs;
-    std::vector<ShotDef>      shots;
-    std::vector<std::string>  imported_files;
-    AudioTrackDef             audio;
+    std::vector<AssetDef>           assets;
+    std::vector<RigDef>             rigs;
+    std::vector<ShotDef>            shots;
+    std::vector<std::string>        imported_files;
+    AudioTrackDef                   audio;
 
     float total_duration() const noexcept {
         if (shots.empty()) return 0.0f;

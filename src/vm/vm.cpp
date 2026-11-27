@@ -10,6 +10,72 @@ namespace {
 
 constexpr float PI = 3.14159265358979323846f;
 
+// Classic Ken Perlin 3D Improved Noise permutation table
+constexpr uint8_t kPerm256[256] = {
+    151,160,137,91,90,15,131,13,201,95,96,53,194,233,7,225,
+    140,36,103,30,69,142,8,99,37,240,21,10,23,190,6,148,
+    247,120,234,75,0,26,197,62,94,252,219,203,117,35,11,32,
+    57,177,33,88,237,149,56,87,174,20,125,136,171,168,68,175,
+    74,165,71,134,139,48,27,166,77,146,158,231,83,111,229,122,
+    60,211,133,230,220,105,92,41,55,46,245,40,244,102,143,54,
+    65,25,63,161,1,216,80,73,209,76,132,187,208,89,18,169,
+    200,196,135,130,116,188,159,86,164,100,109,198,173,186,3,64,
+    52,217,226,250,124,123,5,202,38,147,118,126,255,82,85,212,
+    207,206,59,227,47,16,58,17,182,189,28,42,223,183,170,213,
+    119,248,152,2,44,154,163,70,221,153,101,155,167,43,172,9,
+    129,22,39,253,19,98,108,110,79,113,224,232,178,185,112,104,
+    218,246,97,228,251,34,242,193,238,210,144,12,191,179,162,241,
+    81,51,145,235,249,14,239,107,49,192,214,31,181,199,106,157,
+    184,84,204,176,115,121,50,45,127,4,150,254,138,236,205,93,
+    222,114,67,29,24,72,243,141,128,195,78,66,215,61,156,180
+};
+
+inline uint8_t perm_at(int i) noexcept { return kPerm256[i & 255]; }
+inline float fade_perlin(float t) noexcept { return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f); }
+inline float lerp_f(float a, float b, float t) noexcept { return a + t * (b - a); }
+
+inline float grad_perlin(int hash, float x, float y, float z) noexcept {
+    int h = hash & 15;
+    float u = h < 8 ? x : y;
+    float v = h < 4 ? y : (h == 12 || h == 14 ? x : z);
+    return ((h & 1) == 0 ? u : -u) + ((h & 2) == 0 ? v : -v);
+}
+
+float perlin_noise3(float x, float y, float z) noexcept {
+    int X = static_cast<int>(std::floor(x)) & 255;
+    int Y = static_cast<int>(std::floor(y)) & 255;
+    int Z = static_cast<int>(std::floor(z)) & 255;
+    x -= std::floor(x);
+    y -= std::floor(y);
+    z -= std::floor(z);
+
+    float u = fade_perlin(x);
+    float v = fade_perlin(y);
+    float w = fade_perlin(z);
+
+    int A  = perm_at(X) + Y;
+    int AA = perm_at(A) + Z;
+    int AB = perm_at(A + 1) + Z;
+    int B  = perm_at(X + 1) + Y;
+    int BA = perm_at(B) + Z;
+    int BB = perm_at(B + 1) + Z;
+
+    float g000 = grad_perlin(perm_at(AA),     x,        y,        z);
+    float g100 = grad_perlin(perm_at(BA),     x - 1.0f, y,        z);
+    float g010 = grad_perlin(perm_at(AB),     x,        y - 1.0f, z);
+    float g110 = grad_perlin(perm_at(BB),     x - 1.0f, y - 1.0f, z);
+    float g001 = grad_perlin(perm_at(AA + 1), x,        y,        z - 1.0f);
+    float g101 = grad_perlin(perm_at(BA + 1), x - 1.0f, y,        z - 1.0f);
+    float g011 = grad_perlin(perm_at(AB + 1), x,        y - 1.0f, z - 1.0f);
+    float g111 = grad_perlin(perm_at(BB + 1), x - 1.0f, y - 1.0f, z - 1.0f);
+
+    float res = lerp_f(
+        lerp_f(lerp_f(g000, g100, u), lerp_f(g010, g110, u), v),
+        lerp_f(lerp_f(g001, g101, u), lerp_f(g011, g111, u), v),
+        w);
+    return std::clamp(res, -1.0f, 1.0f);
+}
+
 inline float eval_ease(EaseType type, float t) noexcept {
     t = std::clamp(t, 0.0f, 1.0f);
     switch (type) {
@@ -106,6 +172,25 @@ inline float u32_to_f32_bits(uint32_t u) noexcept {
     return v;
 }
 
+inline uint32_t pack_trim_u32(float t0, float t1) noexcept {
+    uint32_t a = static_cast<uint32_t>(std::lround(std::clamp(t0, 0.0f, 1.0f) * 65535.0f));
+    uint32_t b = static_cast<uint32_t>(std::lround(std::clamp(t1, 0.0f, 1.0f) * 65535.0f));
+    return (a & 0xFFFFu) | ((b & 0xFFFFu) << 16u);
+}
+
+inline float pack_dash_f32(float dash_len, float gap_len, float dash_offset) noexcept {
+    if (dash_len <= 0.0f) return 0.0f;
+    float period = dash_len + std::max(0.0f, gap_len);
+    if (period <= 1e-5f) return 0.0f;
+    uint32_t d11 = static_cast<uint32_t>(std::clamp(std::round(dash_len * 4.0f), 1.0f, 2047.0f));
+    uint32_t g11 = static_cast<uint32_t>(std::clamp(std::round(std::max(0.0f, gap_len) * 4.0f), 0.0f, 2047.0f));
+    float norm_off = std::fmod(dash_offset, period) / period;
+    if (norm_off < 0.0f) norm_off += 1.0f;
+    uint32_t p10 = static_cast<uint32_t>(std::clamp(std::round(norm_off * 1023.0f), 0.0f, 1023.0f));
+    uint32_t packed = d11 | (g11 << 11u) | (p10 << 22u);
+    return u32_to_f32_bits(packed);
+}
+
 struct CallFrame {
     uint32_t return_ip;
     uint32_t local_base;
@@ -119,6 +204,7 @@ struct PathBuilder {
     float    sub_start_y = 0.0f;
     float    cur_x       = 0.0f;
     float    cur_y       = 0.0f;
+    float    cum_len     = 0.0f;
     bool     has_point   = false;
     float    min_x       =  1e9f;
     float    min_y       =  1e9f;
@@ -134,12 +220,16 @@ struct PathBuilder {
 
     void add_line(PathSeg* segs, uint32_t& count, uint32_t max_segs, float x1, float y1) noexcept {
         if (!has_point || count >= max_segs) return;
+        const float dx = x1 - cur_x;
+        const float dy = y1 - cur_y;
+        cum_len += std::sqrt(dx * dx + dy * dy);
+
         PathSeg& s = segs[count++];
         s.p0x = cur_x; s.p0y = cur_y;
         s.p1x = 0.0f;  s.p1y = 0.0f;
         s.p2x = x1;    s.p2y = y1;
         s.is_quad = 0.0f;
-        s.pad = 0.0f;
+        s.pad = cum_len;
         include_pt(cur_x, cur_y);
         include_pt(x1, y1);
         cur_x = x1;
@@ -149,12 +239,25 @@ struct PathBuilder {
     void add_quad(PathSeg* segs, uint32_t& count, uint32_t max_segs,
                   float cx, float cy, float x1, float y1) noexcept {
         if (!has_point || count >= max_segs) return;
+        // 8-chord quadratic Bezier arc length estimate
+        float approx_len = 0.0f;
+        float px = cur_x, py = cur_y;
+        for (int k = 1; k <= 8; ++k) {
+            float t  = float(k) * 0.125f;
+            float mt = 1.0f - t;
+            float nx = mt * mt * cur_x + 2.0f * mt * t * cx + t * t * x1;
+            float ny = mt * mt * cur_y + 2.0f * mt * t * cy + t * t * y1;
+            approx_len += std::hypot(nx - px, ny - py);
+            px = nx; py = ny;
+        }
+        cum_len += approx_len;
+
         PathSeg& s = segs[count++];
         s.p0x = cur_x; s.p0y = cur_y;
         s.p1x = cx;    s.p1y = cy;
         s.p2x = x1;    s.p2y = y1;
         s.is_quad = 1.0f;
-        s.pad = 0.0f;
+        s.pad = cum_len;
         include_pt(cur_x, cur_y);
         include_pt(cx, cy);
         include_pt(x1, y1);
@@ -166,6 +269,7 @@ struct PathBuilder {
 bool eval_shot_slice(const CompiledProgram& prog,
                      const FontAtlas& font,
                      const ShotDef& shot,
+                     uint32_t shot_index,
                      float global_time,
                      uint32_t frame_index,
                      FrameArena& arena,
@@ -194,6 +298,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                                   : 0.0f;
 
     bool        in_layer = false;
+    uint32_t    layer_ordinal = 0;
     PathBuilder pb{};
 
     float     stack[VirtualMachine::MAX_STACK];
@@ -234,19 +339,22 @@ bool eval_shot_slice(const CompiledProgram& prog,
     auto ensure_layer = [&]() -> bool {
         if (in_layer) return true;
         if (layer_count >= max_layers) { out_error = "Max layers exceeded"; return false; }
-        LayerSlice& L = layers[layer_count];
-        L.name_hash   = fnv1a_hash("__default");
-        L.blend       = BlendMode::Normal;
-        L.opacity     = 1.0f;
-        L.cmd_offset  = cmd_count;
-        L.cmd_count   = 0;
+        LayerSlice& L  = layers[layer_count];
+        L.name_hash    = fnv1a_hash("__default");
+        L.blend        = BlendMode::Normal;
+        L.opacity      = 1.0f;
+        L.cmd_offset   = cmd_count;
+        L.cmd_count    = 0;
         L.clear_color  = 0;
         L.has_clear    = false;
         L.blur_radius  = 0.0f;
         L.dissolve     = 1.0f;
         L.sway_px      = 0.0f;
         L.flutter_time = 0.0f;
+        L.offset_x     = 0.0f;
         L.shade_mode   = LayerShadeMode::None;
+        L.cache_static = false;
+        L.cache_key    = 0;
         in_layer       = true;
         return true;
     };
@@ -285,6 +393,19 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::LOAD_SHOT_DUR:    if (!push(shot_dur)) return false; break;
             case OpCode::LOAD_AUDIO_LEVEL: if (!push(audio_level)) return false; break;
             case OpCode::LOAD_AUDIO_BASS:  if (!push(audio_bass)) return false; break;
+            case OpCode::LOAD_ARRAY_ELEM: {
+                uint16_t arr_idx = read_u16();
+                int32_t  elem_i  = static_cast<int32_t>(std::floor(pop() + 0.0001f));
+                float val = 0.0f;
+                if (arr_idx < prog.arrays.size()) {
+                    const auto& arr = prog.arrays[arr_idx];
+                    if (elem_i >= 0 && static_cast<size_t>(elem_i) < arr.size()) {
+                        val = arr[static_cast<size_t>(elem_i)];
+                    }
+                }
+                if (!push(val)) return false;
+                break;
+            }
 
             case OpCode::ADD: { float b = pop(), a = pop(); push(a + b); break; }
             case OpCode::SUB: { float b = pop(), a = pop(); push(a - b); break; }
@@ -320,6 +441,27 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 x = (x ^ (x >> 13)) * 1274126177u;
                 x ^= (x >> 16);
                 push(float(x % 100003u) / 100003.0f);
+                break;
+            }
+            case OpCode::NOISE2: {
+                float y = pop(), x = pop();
+                push(perlin_noise3(x, y, 0.0f));
+                break;
+            }
+            case OpCode::NOISE3: {
+                float z = pop(), y = pop(), x = pop();
+                push(perlin_noise3(x, y, z));
+                break;
+            }
+            case OpCode::RAND1: {
+                float s = pop();
+                uint32_t h = f32_to_u32_bits(s == 0.0f ? 0.0f : s);
+                h ^= h >> 16u;
+                h *= 0x7feb352du;
+                h ^= h >> 15u;
+                h *= 0x846ca68bu;
+                h ^= h >> 16u;
+                push(float(h & 0x00FFFFFFu) / float(0x01000000u));
                 break;
             }
             case OpCode::PACK_RGBA: {
@@ -504,14 +646,16 @@ bool eval_shot_slice(const CompiledProgram& prog,
             }
 
             case OpCode::BEGIN_LAYER: {
-                uint16_t str_idx = read_u16();
-                auto     blend   = static_cast<BlendMode>(read_u8());
-                auto     shade   = static_cast<LayerShadeMode>(read_u8());
-                float    flutter = pop();
-                float    sway    = pop();
-                float    diss    = pop();
-                float    blur    = pop();
-                float    opacity = pop();
+                uint16_t str_idx    = read_u16();
+                auto     blend      = static_cast<BlendMode>(read_u8());
+                auto     shade      = static_cast<LayerShadeMode>(read_u8());
+                uint8_t  cache_flag = read_u8();
+                float    off_x      = pop();
+                float    flutter    = pop();
+                float    sway       = pop();
+                float    diss       = pop();
+                float    blur       = pop();
+                float    opacity    = pop();
                 if (in_layer) {
                     layers[layer_count].cmd_count = cmd_count - layers[layer_count].cmd_offset;
                     ++layer_count;
@@ -530,8 +674,16 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 L.dissolve     = std::clamp(diss, 0.0f, 1.0f);
                 L.sway_px      = sway;
                 L.flutter_time = flutter;
+                L.offset_x     = off_x;
                 L.shade_mode   = shade;
-                in_layer       = true;
+                L.cache_static = (cache_flag != 0);
+                uint64_t key   = prog.compile_id * 1099511628211ull;
+                key ^= uint64_t(shot_index + 1) * 0x9e3779b97f4a7c15ull;
+                key ^= uint64_t(layer_ordinal + 1) * 0xbf58476d1ce4e5b9ull;
+                key ^= uint64_t(L.name_hash) << 17u;
+                L.cache_key = key;
+                ++layer_ordinal;
+                in_layer = true;
                 break;
             }
             case OpCode::END_LAYER: {
@@ -550,22 +702,49 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 break;
             }
 
-            case OpCode::DRAW_RECT: {
-                uint8_t  flags    = read_u8();
-                float    grad_pow = pop();
-                float    feather  = std::max(0.0f, pop());
-                float    stroke_w = pop();
-                uint32_t stroke   = f32_to_u32_bits(pop());
-                uint32_t fill     = f32_to_u32_bits(pop());
-                float    h        = pop();
-                float    w        = pop();
-                float    y        = pop();
-                float    x        = pop();
+            case OpCode::BEGIN_CLIP: {
                 if (!ensure_layer()) return false;
                 if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
-                c.type         = static_cast<uint32_t>(PrimType::Rect);
+                c.type = static_cast<uint32_t>(PrimType::BeginClip);
+                break;
+            }
+            case OpCode::END_CLIP_SHAPE: {
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type = static_cast<uint32_t>(PrimType::EndClipShape);
+                break;
+            }
+            case OpCode::END_CLIP: {
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type = static_cast<uint32_t>(PrimType::EndClip);
+                break;
+            }
+
+            case OpCode::DRAW_RECT: {
+                uint8_t  flags      = read_u8();
+                float    corner_r   = pop();
+                float    grad_ang   = pop() * (PI / 180.0f);
+                float    grad_pow   = pop();
+                float    feather    = std::max(0.0f, pop());
+                float    stroke_w   = pop();
+                uint32_t stroke     = f32_to_u32_bits(pop());
+                uint32_t fill       = f32_to_u32_bits(pop());
+                float    h          = pop();
+                float    w          = pop();
+                float    y          = pop();
+                float    x          = pop();
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type         = static_cast<uint32_t>(corner_r > 0.0f ? PrimType::RoundedRect : PrimType::Rect);
                 c.flags        = flags;
                 c.fill_color   = fill;
                 c.stroke_color = stroke;
@@ -574,6 +753,8 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
                 c.params[0] = grad_pow;
                 c.params[1] = stroke_w;
+                c.params[2] = grad_ang;
+                c.params[3] = corner_r;
                 break;
             }
 
@@ -599,12 +780,17 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
                 c.feather      = feather;
                 c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
-                c.params[0] = r; c.params[1] = stroke_w;
+                c.params[0] = r; c.params[1] = stroke_w; c.params[3] = r;
                 break;
             }
 
             case OpCode::DRAW_CIRCLE: {
-                uint8_t  flags    = read_u8();
+                uint16_t flags    = read_u16();
+                float    dash_off = pop();
+                float    gap_len  = pop();
+                float    dash_len = pop();
+                float    trim1    = pop();
+                float    trim0    = pop();
                 float    tex_sc   = pop();
                 float    aux_p    = pop();
                 float    feather  = std::max(0.0f, pop());
@@ -626,43 +812,29 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 c.feather      = feather;
                 c.geom[0] = cx; c.geom[1] = cy; c.geom[2] = r; c.geom[3] = r;
                 c.params[0] = r; c.params[1] = stroke_w; c.params[2] = aux_p; c.params[3] = tex_sc;
-                break;
-            }
-
-            case OpCode::DRAW_MIST: {
-                uint8_t  flags = read_u8();
-                uint32_t color = f32_to_u32_bits(pop());
-                float    bot_w = pop();
-                float    top_w = pop();
-                float    off_x = pop();
-                float    scale = pop();
-                float    h     = pop();
-                float    w     = pop();
-                float    y     = pop();
-                float    x     = pop();
-                if (!ensure_layer()) return false;
-                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
-                DrawCmd& c = cmds[cmd_count++];
-                std::memset(&c, 0, sizeof(DrawCmd));
-                c.type       = static_cast<uint32_t>(PrimType::Noise);
-                c.flags      = flags | PRIM_HAS_FILL;
-                c.fill_color = color;
-                std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
-                c.feather    = 1.0f;
-                c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
-                c.params[0] = scale; c.params[1] = off_x; c.params[2] = top_w; c.params[3] = bot_w;
+                if (flags & PRIM_HAS_TRIM) {
+                    c.asset_id = pack_trim_u32(trim0, trim1);
+                }
+                if (flags & PRIM_HAS_DASH) {
+                    c.params[3] = pack_dash_f32(dash_len, gap_len, dash_off);
+                }
                 break;
             }
 
             case OpCode::DRAW_LINE: {
-                uint8_t  flags   = read_u8();
-                float    feather = std::max(0.0f, pop());
-                uint32_t color   = f32_to_u32_bits(pop());
-                float    width   = pop();
-                float    y1      = pop();
-                float    x1      = pop();
-                float    y0      = pop();
-                float    x0      = pop();
+                uint16_t flags    = read_u16();
+                float    dash_off = pop();
+                float    gap_len  = pop();
+                float    dash_len = pop();
+                float    trim1    = pop();
+                float    trim0    = pop();
+                float    feather  = std::max(0.0f, pop());
+                uint32_t color    = f32_to_u32_bits(pop());
+                float    width    = pop();
+                float    y1       = pop();
+                float    x1       = pop();
+                float    y0       = pop();
+                float    x0       = pop();
                 if (!ensure_layer()) return false;
                 if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
@@ -674,6 +846,12 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 c.feather      = feather;
                 c.geom[0] = x0; c.geom[1] = y0; c.geom[2] = x1; c.geom[3] = y1;
                 c.params[1] = width;
+                if (flags & PRIM_HAS_TRIM) {
+                    c.asset_id = pack_trim_u32(trim0, trim1);
+                }
+                if (flags & PRIM_HAS_DASH) {
+                    c.params[3] = pack_dash_f32(dash_len, gap_len, dash_off);
+                }
                 break;
             }
 
@@ -799,6 +977,31 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 break;
             }
 
+            case OpCode::DRAW_MIST: {
+                uint8_t  flags = read_u8();
+                uint32_t color = f32_to_u32_bits(pop());
+                float    bot_w = pop();
+                float    top_w = pop();
+                float    off_x = pop();
+                float    scale = pop();
+                float    h     = pop();
+                float    w     = pop();
+                float    y     = pop();
+                float    x     = pop();
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type       = static_cast<uint32_t>(PrimType::Noise);
+                c.flags      = flags | PRIM_HAS_FILL;
+                c.fill_color = color;
+                std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                c.feather    = 1.0f;
+                c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
+                c.params[0] = scale; c.params[1] = off_x; c.params[2] = top_w; c.params[3] = bot_w;
+                break;
+            }
+
             case OpCode::BEGIN_PATH: {
                 pb = PathBuilder{};
                 pb.active     = true;
@@ -867,7 +1070,12 @@ bool eval_shot_slice(const CompiledProgram& prog,
             }
 
             case OpCode::END_PATH: {
-                uint8_t  flags    = read_u8();
+                uint16_t flags    = read_u16();
+                float    dash_off = pop();
+                float    gap_len  = pop();
+                float    dash_len = pop();
+                float    trim1    = pop();
+                float    trim0    = pop();
                 float    feather  = std::max(0.0f, pop());
                 float    stroke_w = pop();
                 uint32_t stroke   = f32_to_u32_bits(pop());
@@ -892,6 +1100,12 @@ bool eval_shot_slice(const CompiledProgram& prog,
                     c.params[0]    = float(pb.seg_offset);
                     c.params[1]    = stroke_w;
                     c.params[2]    = float(count);
+                    if (flags & PRIM_HAS_TRIM) {
+                        c.asset_id = pack_trim_u32(trim0, trim1);
+                    }
+                    if (flags & PRIM_HAS_DASH) {
+                        c.params[3] = pack_dash_f32(dash_len, gap_len, dash_off);
+                    }
                 }
                 pb.active = false;
                 break;
@@ -1012,9 +1226,9 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         return false;
     }
 
-    const size_t avail     = arena.remaining();
-    const size_t reserve   = 32768; // Reserve room for interpolated text scratch
-    const size_t usable    = (avail > reserve) ? (avail - reserve) : 0;
+    const size_t avail   = arena.remaining();
+    const size_t reserve = 32768;
+    const size_t usable  = (avail > reserve) ? (avail - reserve) : 0;
     const uint32_t dyn_max_cmds = std::min<uint32_t>(
         MAX_CMDS, static_cast<uint32_t>((usable * 5u) / (8u * sizeof(DrawCmd))));
     const uint32_t dyn_max_segs = std::min<uint32_t>(
@@ -1023,7 +1237,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     DrawCmd* cmds = dyn_max_cmds ? arena.alloc<DrawCmd>(dyn_max_cmds) : nullptr;
     PathSeg* segs = dyn_max_segs ? arena.alloc<PathSeg>(dyn_max_segs) : nullptr;
 
-    if (!cmds || !segs || !layers || !posts) {
+    if (!cmds || !segs) {
         out_error = "FrameArena capacity exceeded";
         return false;
     }
@@ -1056,7 +1270,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     const ShotDef& shot_a     = prog.shots[shot_idx];
     const float    shot_a_end = shot_a.start_sec + shot_a.duration_sec;
 
-    if (!eval_shot_slice(prog, font, shot_a, out_packet.time_sec, out_packet.frame_index,
+    if (!eval_shot_slice(prog, font, shot_a, static_cast<uint32_t>(shot_idx),
+                         out_packet.time_sec, out_packet.frame_index,
                          arena,
                          cmds, cmd_count, dyn_max_cmds,
                          segs, seg_count, dyn_max_segs,
@@ -1069,7 +1284,6 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     out_packet.shot_count = 1;
     out_packet.camera     = out_packet.shots[0].camera;
 
-    // Check if we are inside an outgoing transition window into shot_idx + 1
     if (shot_idx + 1 < prog.shots.size() &&
         shot_a.transition.mode != TransitionMode::None &&
         shot_a.transition.duration_sec > 0.0f) {
@@ -1080,7 +1294,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             const std::string* cap_b  = nullptr;
 
             float shot_b_eval_time = shot_b.start_sec + (out_packet.time_sec - trans_start);
-            if (!eval_shot_slice(prog, font, shot_b, shot_b_eval_time, out_packet.frame_index,
+            if (!eval_shot_slice(prog, font, shot_b, static_cast<uint32_t>(shot_idx + 1),
+                                 shot_b_eval_time, out_packet.frame_index,
                                  arena,
                                  cmds, cmd_count, dyn_max_cmds,
                                  segs, seg_count, dyn_max_segs,
@@ -1135,6 +1350,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         bg.geom[2]    = box_w;
         bg.geom[3]    = box_h;
         bg.params[0]  = 10.0f;
+        bg.params[3]  = 10.0f;
 
         emit_text_glyph_cmds(font, *active_cap_str,
                              float(prog.width) * 0.5f,

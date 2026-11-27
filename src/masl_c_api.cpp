@@ -7,16 +7,18 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct masl_engine {
-    std::vector<uint8_t>  arena_storage;
-    masl::FrameArena      arena;
-    masl::FontAtlas       font_atlas;
-    masl::CompiledProgram program;
-    masl::FramePacket     packet{};
-    std::string           last_error;
-    bool                  hud_active = false;
+    std::vector<uint8_t>                         arena_storage;
+    masl::FrameArena                             arena;
+    masl::FontAtlas                              font_atlas;
+    masl::CompiledProgram                        program;
+    masl::FramePacket                            packet{};
+    std::string                                  last_error;
+    std::unordered_map<std::string, std::string> cli_vars;
+    bool                                         hud_active = false;
 
     explicit masl_engine(size_t arena_bytes)
         : arena_storage(arena_bytes > 0 ? arena_bytes : (4 * 1024 * 1024)),
@@ -52,6 +54,17 @@ void masl_destroy(masl_engine_t* engine) {
     delete engine;
 }
 
+void masl_clear_vars(masl_engine_t* engine) {
+    if (!engine) return;
+    engine->cli_vars.clear();
+}
+
+bool masl_set_var(masl_engine_t* engine, const char* name, const char* value) {
+    if (!engine || !name || !*name || !value) return false;
+    engine->cli_vars[std::string(name)] = std::string(value);
+    return true;
+}
+
 bool masl_compile(masl_engine_t* engine, const char* source, size_t length) {
     return masl_compile_with_path(engine, source, length, nullptr);
 }
@@ -65,7 +78,8 @@ bool masl_compile_with_path(masl_engine_t* engine,
     return masl::compile_masl(std::string_view(source, length),
                               engine->program,
                               engine->last_error,
-                              file_path ? std::string_view(file_path) : std::string_view{});
+                              file_path ? std::string_view(file_path) : std::string_view{},
+                              &engine->cli_vars);
 }
 
 const char* masl_get_error(const masl_engine_t* engine) {
@@ -205,7 +219,7 @@ void masl_hud_rounded_rect(masl_engine_t* engine, float x, float y, float w, flo
     c->fill_color   = fill_rgba;
     c->stroke_color = stroke_rgba;
     c->geom[0] = x; c->geom[1] = y; c->geom[2] = w; c->geom[3] = h;
-    c->params[0] = r; c->params[1] = stroke_w;
+    c->params[0] = r; c->params[1] = stroke_w; c->params[3] = r;
 }
 
 void masl_hud_circle(masl_engine_t* engine, float cx, float cy, float r,
@@ -243,9 +257,9 @@ void masl_hud_triangle(masl_engine_t* engine,
 
     const uint32_t seg_offset = engine->packet.path_seg_count;
     auto* segs = const_cast<masl::PathSeg*>(engine->packet.path_segments);
-    segs[seg_offset + 0] = {x0, y0, 0.0f, 0.0f, x1, y1, 0.0f, 0.0f};
-    segs[seg_offset + 1] = {x1, y1, 0.0f, 0.0f, x2, y2, 0.0f, 0.0f};
-    segs[seg_offset + 2] = {x2, y2, 0.0f, 0.0f, x0, y0, 0.0f, 0.0f};
+    segs[seg_offset + 0] = {x0, y0, 0.0f, 0.0f, x1, y1, 0.0f, 1.0f};
+    segs[seg_offset + 1] = {x1, y1, 0.0f, 0.0f, x2, y2, 0.0f, 2.0f};
+    segs[seg_offset + 2] = {x2, y2, 0.0f, 0.0f, x0, y0, 0.0f, 3.0f};
     engine->packet.path_seg_count += 3;
 
     c->type       = static_cast<uint32_t>(masl::PrimType::Path);
@@ -324,6 +338,11 @@ void masl_gl_render(masl_gl_renderer_t* gl, const void* frame_packet) {
 void masl_gl_blit_to_screen(masl_gl_renderer_t* gl, uint32_t window_w, uint32_t window_h) {
     if (!gl) return;
     reinterpret_cast<masl::OpenGLRenderer*>(gl)->blit_to_screen(window_w, window_h);
+}
+
+bool masl_gl_readback_rgba(masl_gl_renderer_t* gl, uint8_t* out_top_down_rgba) {
+    if (!gl || !out_top_down_rgba) return false;
+    return reinterpret_cast<masl::OpenGLRenderer*>(gl)->readback_rgba(out_top_down_rgba);
 }
 
 uint32_t masl_gl_get_output_texture(const masl_gl_renderer_t* gl) {

@@ -2,7 +2,9 @@
 #include "../audio/masl_audio.hpp"
 #include "../ir/masl_ir.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -17,15 +19,17 @@ namespace masl {
 
 namespace {
 
+std::atomic<uint64_t> g_compile_seq{1};
+
 enum class TokKind {
     End, Ident, Number, String, Color,
-    LParen, RParen, LBrace, RBrace,
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket,
     Colon, Comma, At,
     Arrow, DotDot,
     Plus, Minus, Star, Slash, Percent,
     Eq, EqEq, BangEq, Lt, Le, Gt, Ge,
-    KwCanvas, KwPalette, KwAssets, KwImport, KwAudio, KwRig, KwShot, KwTransition, KwCamera,
-    KwLayer, KwPost, KwCaption, KwPath, KwKeyframes,
+    KwCanvas, KwPalette, KwAssets, KwImport, KwAudio, KwVar, KwRig, KwShot, KwTransition, KwCamera,
+    KwLayer, KwClip, KwPost, KwCaption, KwPath, KwKeyframes,
     KwLet, KwIf, KwElse, KwWhile, KwFor, KwIn, KwGroup,
     KwOver, KwEase
 };
@@ -127,6 +131,8 @@ public:
                 case ')': single = TokKind::RParen; break;
                 case '{': single = TokKind::LBrace; break;
                 case '}': single = TokKind::RBrace; break;
+                case '[': single = TokKind::LBracket; break;
+                case ']': single = TokKind::RBracket; break;
                 case ':': single = TokKind::Colon; break;
                 case ',': single = TokKind::Comma; break;
                 case '@': single = TokKind::At; break;
@@ -189,11 +195,13 @@ private:
         if (id == "assets")     return TokKind::KwAssets;
         if (id == "import")     return TokKind::KwImport;
         if (id == "audio")      return TokKind::KwAudio;
+        if (id == "var")        return TokKind::KwVar;
         if (id == "rig")        return TokKind::KwRig;
         if (id == "shot")       return TokKind::KwShot;
         if (id == "transition") return TokKind::KwTransition;
         if (id == "camera")     return TokKind::KwCamera;
         if (id == "layer")      return TokKind::KwLayer;
+        if (id == "clip")       return TokKind::KwClip;
         if (id == "post")       return TokKind::KwPost;
         if (id == "caption")    return TokKind::KwCaption;
         if (id == "path")       return TokKind::KwPath;
@@ -217,17 +225,116 @@ std::string_view trim_view(std::string_view sv) {
     return sv;
 }
 
+bool try_parse_float(std::string_view sv, float& out_val) {
+    sv = trim_view(sv);
+    if (sv.empty()) return false;
+    std::string tmp(sv);
+    char* endp = nullptr;
+    double d = std::strtod(tmp.c_str(), &endp);
+    if (endp == tmp.c_str() || *endp != '\0' || !std::isfinite(d)) return false;
+    out_val = static_cast<float>(d);
+    return true;
+}
+
 bool is_builtin_var(std::string_view name) {
     return name == "time" || name == "global_time" || name == "duration" ||
            name == "frame" || name == "width" || name == "height" ||
            name == "audio_level" || name == "bass" || name == "pi";
 }
 
+std::vector<std::string> split_csv_row(std::string_view line) {
+    std::vector<std::string> fields;
+    std::string cur;
+    bool in_quotes = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+        if (c == '"') {
+            if (in_quotes && i + 1 < line.size() && line[i + 1] == '"') {
+                cur.push_back('"');
+                ++i;
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if (c == ',' && !in_quotes) {
+            fields.push_back(std::string(trim_view(cur)));
+            cur.clear();
+        } else if (c != '\r') {
+            cur.push_back(c);
+        }
+    }
+    fields.push_back(std::string(trim_view(cur)));
+    return fields;
+}
+
+std::vector<float> extract_json_array_values(const std::string& json, const std::string& target_key) {
+    size_t pos = 0;
+    auto skip_ws = [&]() {
+        while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    };
+    auto parse_str = [&]() -> std::string {
+        std::string s;
+        if (pos < json.size() && json[pos] == '"') ++pos;
+        while (pos < json.size() && json[pos] != '"') {
+            if (json[pos] == '\\' && pos + 1 < json.size()) ++pos;
+            s.push_back(json[pos++]);
+        }
+        if (pos < json.size() && json[pos] == '"') ++pos;
+        return s;
+    };
+    auto parse_num_arr = [&]() -> std::vector<float> {
+        std::vector<float> out;
+        if (pos >= json.size() || json[pos] != '[') return out;
+        ++pos;
+        for (;;) {
+            skip_ws();
+            if (pos >= json.size() || json[pos] == ']') { if (pos < json.size()) ++pos; break; }
+            size_t start = pos;
+            while (pos < json.size() && json[pos] != ',' && json[pos] != ']' &&
+                   !std::isspace(static_cast<unsigned char>(json[pos]))) {
+                ++pos;
+            }
+            float v = 0.0f;
+            if (try_parse_float(std::string_view(json.data() + start, pos - start), v)) {
+                out.push_back(v);
+            }
+            skip_ws();
+            if (pos < json.size() && json[pos] == ',') ++pos;
+        }
+        return out;
+    };
+
+    skip_ws();
+    if (target_key.empty() && pos < json.size() && json[pos] == '[') {
+        return parse_num_arr();
+    }
+
+    while (pos < json.size()) {
+        skip_ws();
+        if (pos >= json.size()) break;
+        if (json[pos] == '"') {
+            std::string key = parse_str();
+            skip_ws();
+            if (pos < json.size() && json[pos] == ':') {
+                ++pos;
+                skip_ws();
+                if ((target_key.empty() || key == target_key) && pos < json.size() && json[pos] == '[') {
+                    return parse_num_arr();
+                }
+            }
+        } else {
+            ++pos;
+        }
+    }
+    throw std::runtime_error("JSON numeric array not found" +
+                             (target_key.empty() ? "" : (" for key '" + target_key + "'")));
+}
+
 class Compiler {
 public:
     Compiler(std::vector<Token> tokens,
              CompiledProgram& prog,
-             std::string_view source_path)
+             std::string_view source_path,
+             const std::unordered_map<std::string, std::string>* cli_vars)
         : toks_(std::move(tokens)), prog_(prog) {
         std::error_code ec;
         if (!source_path.empty()) {
@@ -241,6 +348,17 @@ public:
             imported_once_.insert(key);
         } else {
             current_dir_ = fs::current_path(ec);
+        }
+
+        if (cli_vars) {
+            for (const auto& kv : *cli_vars) {
+                cli_vars_[kv.first] = kv.second;
+                string_vars_[kv.first] = kv.second;
+                float nv = 0.0f;
+                if (try_parse_float(kv.second, nv)) {
+                    num_vars_[kv.first] = nv;
+                }
+            }
         }
     }
 
@@ -272,6 +390,11 @@ private:
     std::unordered_set<std::string> imported_once_;
     std::vector<std::string> imported_sources_;
 
+    std::unordered_map<std::string, std::string> cli_vars_;
+    std::unordered_map<std::string, std::string> string_vars_;
+    std::unordered_map<std::string, float>       num_vars_;
+    std::unordered_map<std::string, uint16_t>    arrays_;
+
     std::unordered_map<std::string, uint32_t> palette_;
     std::unordered_map<std::string, uint32_t> assets_;
     std::unordered_map<std::string, uint8_t>  locals_;
@@ -285,9 +408,11 @@ private:
             else if (match(TokKind::KwAssets))  parse_assets();
             else if (match(TokKind::KwImport))  parse_import(timeline_cursor);
             else if (match(TokKind::KwAudio))   parse_audio();
+            else if (match(TokKind::KwVar))     parse_var();
+            else if (match(TokKind::KwLet))     parse_top_level_let();
             else if (match(TokKind::KwRig))     parse_rig();
             else if (match(TokKind::KwShot))    parse_shot(timeline_cursor);
-            else error("Expected top-level declaration (canvas, palette, assets, import, audio, rig, or shot)");
+            else error("Expected top-level declaration (canvas, palette, assets, import, audio, var, let, rig, or shot)");
         }
     }
 
@@ -380,14 +505,179 @@ private:
     void emit_f32(float v) { emit_op(OpCode::CONST_F32); emit_u16(add_f32(v)); }
     void emit_u32(uint32_t v) { emit_op(OpCode::CONST_U32); emit_u16(add_u32(v)); }
 
-    void parse_import(float& timeline_cursor) {
-        const Token& path_tok = expect(TokKind::String, "Expected relative path string after 'import'");
-        fs::path rel_path(path_tok.text);
+    fs::path resolve_script_rel_path(std::string_view rel_sv) {
+        fs::path rel_path(rel_sv);
         fs::path resolved = rel_path.is_absolute() ? rel_path : (current_dir_ / rel_path);
-
         std::error_code ec;
         fs::path canonical = fs::weakly_canonical(resolved, ec);
-        if (ec) canonical = resolved.lexically_normal();
+        return ec ? resolved.lexically_normal() : canonical;
+    }
+
+    void track_external_file(const fs::path& p) {
+        std::string s = p.lexically_normal().string();
+        if (std::find(prog_.imported_files.begin(), prog_.imported_files.end(), s) ==
+            prog_.imported_files.end()) {
+            prog_.imported_files.push_back(std::move(s));
+        }
+    }
+
+    void parse_var() {
+        const Token& name = expect(TokKind::Ident, "Expected variable name after 'var'");
+        if (is_builtin_var(name.text)) {
+            error("Cannot override read-only built-in variable: " + std::string(name.text));
+        }
+        expect(TokKind::Eq, "Expected '=' after var name");
+        std::string key(name.text);
+
+        if (check(TokKind::String)) {
+            const Token& def_s = advance();
+            if (cli_vars_.find(key) == cli_vars_.end()) {
+                string_vars_[key] = std::string(def_s.text);
+                float nv = 0.0f;
+                if (try_parse_float(def_s.text, nv)) {
+                    num_vars_[key] = nv;
+                }
+            }
+        } else {
+            bool neg = match(TokKind::Minus);
+            const Token& def_n = expect(TokKind::Number, "Expected default string or number in 'var'");
+            float val = static_cast<float>(neg ? -def_n.num_val : def_n.num_val);
+            if (cli_vars_.find(key) == cli_vars_.end()) {
+                num_vars_[key] = val;
+                std::ostringstream ss;
+                ss << val;
+                string_vars_[key] = ss.str();
+            }
+        }
+    }
+
+    uint16_t parse_array_initializer() {
+        std::vector<float> vals;
+        if (match(TokKind::LBracket)) {
+            if (!check(TokKind::RBracket)) {
+                do {
+                    bool neg = match(TokKind::Minus);
+                    const Token& n = expect(TokKind::Number, "Expected numeric literal in array");
+                    vals.push_back(static_cast<float>(neg ? -n.num_val : n.num_val));
+                } while (match(TokKind::Comma));
+            }
+            expect(TokKind::RBracket, "Expected ']' closing array");
+        } else if (check(TokKind::Ident) &&
+                   (peek().text == "load_csv" || peek().text == "load_json")) {
+            const Token& fn = advance();
+            expect(TokKind::LParen, "Expected '('");
+            const Token& path_tok = expect(TokKind::String, "Expected file path string");
+            fs::path file_path = resolve_script_rel_path(path_tok.text);
+
+            std::error_code ec;
+            if (!fs::is_regular_file(file_path, ec)) {
+                error("Data file not found: " + file_path.string());
+            }
+            track_external_file(file_path);
+
+            std::ifstream f(file_path);
+            if (!f) error("Failed to open data file: " + file_path.string());
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            std::string content = ss.str();
+
+            if (fn.text == "load_csv") {
+                int col_idx = 0;
+                std::string col_name;
+                while (match(TokKind::Comma)) {
+                    const Token& k = expect(TokKind::Ident, "Expected 'col'");
+                    expect(TokKind::Colon, "Expected ':'");
+                    if (k.text == "col") {
+                        if (check(TokKind::Number)) {
+                            col_idx = static_cast<int>(advance().num_val);
+                        } else if (check(TokKind::String)) {
+                            col_name = std::string(advance().text);
+                        } else {
+                            error("Expected column index or header name");
+                        }
+                    } else {
+                        error("Unknown load_csv option: " + std::string(k.text));
+                    }
+                }
+                expect(TokKind::RParen, "Expected ')' closing load_csv()");
+
+                std::istringstream lines(content);
+                std::string line;
+                bool first_row = true;
+                while (std::getline(lines, line)) {
+                    if (trim_view(line).empty()) continue;
+                    auto cells = split_csv_row(line);
+                    if (first_row) {
+                        first_row = false;
+                        if (!col_name.empty()) {
+                            bool found = false;
+                            for (size_t c = 0; c < cells.size(); ++c) {
+                                if (cells[c] == col_name) { col_idx = static_cast<int>(c); found = true; break; }
+                            }
+                            if (!found) error("CSV column not found: " + col_name);
+                            continue;
+                        }
+                        if (col_idx >= 0 && static_cast<size_t>(col_idx) < cells.size()) {
+                            float v = 0.0f;
+                            if (!try_parse_float(cells[size_t(col_idx)], v)) {
+                                continue; // Skip header row
+                            }
+                        }
+                    }
+                    if (col_idx >= 0 && static_cast<size_t>(col_idx) < cells.size()) {
+                        float v = 0.0f;
+                        if (try_parse_float(cells[size_t(col_idx)], v)) {
+                            vals.push_back(v);
+                        }
+                    }
+                }
+            } else {
+                std::string key_name;
+                while (match(TokKind::Comma)) {
+                    const Token& k = expect(TokKind::Ident, "Expected 'key'");
+                    expect(TokKind::Colon, "Expected ':'");
+                    if (k.text == "key") {
+                        key_name = std::string(expect(TokKind::String, "Expected key string").text);
+                    } else {
+                        error("Unknown load_json option: " + std::string(k.text));
+                    }
+                }
+                expect(TokKind::RParen, "Expected ')' closing load_json()");
+                vals = extract_json_array_values(content, key_name);
+            }
+        } else {
+            error("Expected array literal '[...]', load_csv(...), or load_json(...)");
+        }
+
+        prog_.arrays.push_back(std::move(vals));
+        return static_cast<uint16_t>(prog_.arrays.size() - 1);
+    }
+
+    void parse_top_level_let() {
+        const Token& name = expect(TokKind::Ident, "Expected variable name");
+        if (is_builtin_var(name.text)) {
+            error("Cannot assign read-only built-in variable: " + std::string(name.text));
+        }
+        expect(TokKind::Eq, "Expected '=' in let binding");
+        std::string key(name.text);
+
+        if (check(TokKind::LBracket) ||
+            (check(TokKind::Ident) && (peek().text == "load_csv" || peek().text == "load_json"))) {
+            arrays_[key] = parse_array_initializer();
+            return;
+        }
+        if (check(TokKind::String)) {
+            string_vars_[key] = std::string(advance().text);
+            return;
+        }
+        bool neg = match(TokKind::Minus);
+        const Token& n = expect(TokKind::Number, "Expected constant number, string, array, or load_csv/load_json at top level");
+        num_vars_[key] = static_cast<float>(neg ? -n.num_val : n.num_val);
+    }
+
+    void parse_import(float& timeline_cursor) {
+        const Token& path_tok = expect(TokKind::String, "Expected relative path string after 'import'");
+        fs::path canonical = resolve_script_rel_path(path_tok.text);
 
         std::string key = canonical.lexically_normal().string();
         for (const std::string& active : active_imports_) {
@@ -395,25 +685,23 @@ private:
                 error("Circular import detected: " + std::string(path_tok.text));
             }
         }
-
         if (imported_once_.find(key) != imported_once_.end()) {
             return;
         }
 
+        std::error_code ec;
         if (!fs::is_regular_file(canonical, ec)) {
-            error("Imported file not found: " + resolved.string());
+            error("Imported file not found: " + canonical.string());
         }
 
         std::ifstream f(canonical);
-        if (!f) {
-            error("Failed to open imported file: " + canonical.string());
-        }
+        if (!f) error("Failed to open imported file: " + canonical.string());
         std::ostringstream ss;
         ss << f.rdbuf();
         imported_sources_.push_back(ss.str());
         const std::string& imp_src = imported_sources_.back();
 
-        prog_.imported_files.push_back(key);
+        track_external_file(canonical);
         imported_once_.insert(key);
         active_imports_.push_back(key);
 
@@ -450,12 +738,7 @@ private:
 
     void parse_audio() {
         const Token& path_tok = expect(TokKind::String, "Expected audio file path string after 'audio'");
-        fs::path rel_path(path_tok.text);
-        fs::path resolved = rel_path.is_absolute() ? rel_path : (current_dir_ / rel_path);
-
-        std::error_code ec;
-        fs::path canonical = fs::weakly_canonical(resolved, ec);
-        if (ec) canonical = resolved.lexically_normal();
+        fs::path canonical = resolve_script_rel_path(path_tok.text);
 
         prog_.audio = AudioTrackDef{};
         prog_.audio.file_path  = canonical.string();
@@ -466,7 +749,7 @@ private:
                    idx_ + 1 < toks_.size() &&
                    toks_[idx_ + 1].kind == TokKind::Colon) {
                 const Token& key = advance();
-                advance(); // :
+                advance();
                 if (key.text == "offset") {
                     bool neg = match(TokKind::Minus);
                     const Token& num = expect(TokKind::Number, "Expected numeric offset in seconds");
@@ -523,15 +806,10 @@ private:
             std::string key(name.text);
             if (check(TokKind::String)) {
                 const Token& path_tok = advance();
-                fs::path rel_path(path_tok.text);
-                fs::path resolved = rel_path.is_absolute() ? rel_path : (current_dir_ / rel_path);
-                std::error_code ec;
-                fs::path canonical = fs::weakly_canonical(resolved, ec);
-                std::string final_path = ec ? resolved.lexically_normal().string() : canonical.string();
-
+                fs::path canonical = resolve_script_rel_path(path_tok.text);
                 uint32_t slot = static_cast<uint32_t>(prog_.assets.size() + 1);
                 assets_[key] = slot;
-                prog_.assets.push_back({key, slot, final_path});
+                prog_.assets.push_back({key, slot, canonical.string()});
             } else if (check(TokKind::Number)) {
                 const Token& slot_tok = advance();
                 uint32_t slot = static_cast<uint32_t>(slot_tok.num_val);
@@ -657,6 +935,7 @@ private:
     void parse_statement() {
         if (match(TokKind::KwCamera))       parse_camera();
         else if (match(TokKind::KwLayer))   parse_layer();
+        else if (match(TokKind::KwClip))    parse_clip();
         else if (match(TokKind::KwPost))    parse_post();
         else if (match(TokKind::KwCaption)) parse_caption();
         else if (match(TokKind::KwPath))    parse_path_block();
@@ -666,10 +945,15 @@ private:
                 error("Cannot assign read-only built-in variable: " + std::string(var.text));
             }
             expect(TokKind::Eq, "Expected '=' in let binding");
-            parse_expr();
-            uint8_t slot = get_or_alloc_local(var.text);
-            emit_op(OpCode::STORE_LOCAL);
-            emit_u8(slot);
+            if (check(TokKind::LBracket) ||
+                (check(TokKind::Ident) && (peek().text == "load_csv" || peek().text == "load_json"))) {
+                arrays_[std::string(var.text)] = parse_array_initializer();
+            } else {
+                parse_expr();
+                uint8_t slot = get_or_alloc_local(var.text);
+                emit_op(OpCode::STORE_LOCAL);
+                emit_u8(slot);
+            }
         } else if (match(TokKind::KwIf))    parse_if();
         else if (match(TokKind::KwWhile))   parse_while();
         else if (match(TokKind::KwFor))     parse_for();
@@ -764,18 +1048,21 @@ private:
         const Token& name = expect(TokKind::Ident, "Expected layer name");
         BlendMode      blend = BlendMode::Normal;
         LayerShadeMode shade = LayerShadeMode::None;
+        uint8_t        cache_flag = 0;
 
         uint8_t opacity_slot = alloc_temp_local();
         uint8_t blur_slot    = alloc_temp_local();
         uint8_t diss_slot    = alloc_temp_local();
         uint8_t sway_slot    = alloc_temp_local();
         uint8_t flut_slot    = alloc_temp_local();
+        uint8_t offx_slot    = alloc_temp_local();
 
         emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(opacity_slot);
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(blur_slot);
         emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(diss_slot);
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sway_slot);
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(flut_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(offx_slot);
 
         if (match(TokKind::LParen)) {
             while (!check(TokKind::RParen) && !check(TokKind::End)) {
@@ -783,13 +1070,13 @@ private:
                 expect(TokKind::Colon, "Expected ':'");
                 if (k.text == "blend") {
                     const Token& b = expect(TokKind::Ident, "Expected blend mode");
-                    if (b.text == "multiply")                           blend = BlendMode::Multiply;
-                    else if (b.text == "screen")                        blend = BlendMode::Screen;
-                    else if (b.text == "overlay")                       blend = BlendMode::Overlay;
-                    else if (b.text == "mask")                          blend = BlendMode::Mask;
-                    else if (b.text == "cutout")                        blend = BlendMode::Cutout;
-                    else if (b.text == "add" || b.text == "additive")   blend = BlendMode::Additive;
-                    else                                                blend = BlendMode::Normal;
+                    if (b.text == "multiply")                         blend = BlendMode::Multiply;
+                    else if (b.text == "screen")                      blend = BlendMode::Screen;
+                    else if (b.text == "overlay")                     blend = BlendMode::Overlay;
+                    else if (b.text == "mask")                        blend = BlendMode::Mask;
+                    else if (b.text == "cutout")                      blend = BlendMode::Cutout;
+                    else if (b.text == "add" || b.text == "additive") blend = BlendMode::Additive;
+                    else                                              blend = BlendMode::Normal;
                 } else if (k.text == "shade") {
                     const Token& s = expect(TokKind::Ident, "Expected shade mode (none, tree_rim, hill_rim)");
                     if (s.text == "tree_rim")      shade = LayerShadeMode::TreeRim;
@@ -805,6 +1092,11 @@ private:
                     parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(sway_slot);
                 } else if (k.text == "flutter") {
                     parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(flut_slot);
+                } else if (k.text == "offset_x") {
+                    parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(offx_slot);
+                } else if (k.text == "cache") {
+                    const Token& b = expect(TokKind::Ident, "Expected true or false");
+                    cache_flag = (b.text == "true") ? 1 : 0;
                 } else {
                     error("Unknown layer option: " + std::string(k.text));
                 }
@@ -818,10 +1110,12 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(diss_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sway_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(flut_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(offx_slot);
         emit_op(OpCode::BEGIN_LAYER);
         emit_u16(add_str(name.text));
         emit_u8(static_cast<uint8_t>(blend));
         emit_u8(static_cast<uint8_t>(shade));
+        emit_u8(cache_flag);
         next_local_ = opacity_slot;
 
         parse_block();
@@ -829,38 +1123,87 @@ private:
         emit_op(OpCode::END_LAYER);
     }
 
+    void parse_clip() {
+        emit_op(OpCode::BEGIN_CLIP);
+        parse_block();
+        emit_op(OpCode::END_CLIP_SHAPE);
+        parse_block();
+        emit_op(OpCode::END_CLIP);
+    }
+
+    bool try_parse_stroke_fx_key(std::string_view key,
+                                 uint16_t& flags,
+                                 uint8_t t0_slot, uint8_t t1_slot,
+                                 uint8_t dash_slot, uint8_t gap_slot, uint8_t doff_slot) {
+        if (key == "trim") {
+            flags |= PRIM_HAS_TRIM;
+            if (match(TokKind::LParen)) {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(t0_slot);
+                expect(TokKind::Comma, "Expected ',' in trim:(start, end)");
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(t1_slot);
+                expect(TokKind::RParen, "Expected ')'");
+            } else {
+                emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t0_slot);
+                parse_expr();   emit_op(OpCode::STORE_LOCAL); emit_u8(t1_slot);
+            }
+            return true;
+        }
+        if (key == "dash") {
+            flags |= PRIM_HAS_DASH;
+            expect(TokKind::LParen, "Expected '(dash_len, gap_len)' for dash");
+            parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(dash_slot);
+            expect(TokKind::Comma, "Expected ',' in dash:(dash_len, gap_len)");
+            parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(gap_slot);
+            expect(TokKind::RParen, "Expected ')'");
+            return true;
+        }
+        if (key == "dash_offset") {
+            flags |= PRIM_HAS_DASH;
+            parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(doff_slot);
+            return true;
+        }
+        return false;
+    }
+
     void parse_path_block() {
         TempScope temp_scope(*this);
-        uint8_t flags       = PRIM_NONE;
+        uint16_t flags      = PRIM_NONE;
         uint8_t fill_slot   = alloc_temp_local();
         uint8_t stroke_slot = alloc_temp_local();
         uint8_t sw_slot     = alloc_temp_local();
         uint8_t fth_slot    = alloc_temp_local();
-        emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
-        emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
+        uint8_t t0_slot     = alloc_temp_local();
+        uint8_t t1_slot     = alloc_temp_local();
+        uint8_t dash_slot   = alloc_temp_local();
+        uint8_t gap_slot    = alloc_temp_local();
+        uint8_t doff_slot   = alloc_temp_local();
+
+        emit_u32(0);    emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
+        emit_u32(0);    emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
         emit_f32(2.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
         emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t0_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t1_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(dash_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(gap_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(doff_slot);
 
         if (match(TokKind::LParen)) {
             while (!check(TokKind::RParen) && !check(TokKind::End)) {
-                const Token& key = expect(TokKind::Ident, "Expected path style key (fill, stroke, width, feather)");
+                const Token& key = expect(TokKind::Ident, "Expected path style key");
                 expect(TokKind::Colon, "Expected ':'");
                 if (key.text == "fill") {
                     flags |= PRIM_HAS_FILL;
-                    parse_color_expr();
-                    emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
+                    parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
                 } else if (key.text == "stroke") {
                     flags |= PRIM_HAS_STROKE;
-                    parse_color_expr();
-                    emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
+                    parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
                 } else if (key.text == "width" || key.text == "stroke_width") {
-                    parse_expr();
-                    emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+                    parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
                 } else if (key.text == "feather") {
-                    parse_expr();
-                    emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
-                } else {
-                    error("Unknown path style option");
+                    parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+                } else if (!try_parse_stroke_fx_key(key.text, flags, t0_slot, t1_slot, dash_slot, gap_slot, doff_slot)) {
+                    error("Unknown path style option: " + std::string(key.text));
                 }
                 match(TokKind::Comma);
             }
@@ -909,8 +1252,13 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(stroke_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sw_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(t0_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(t1_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(dash_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(gap_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(doff_slot);
         emit_op(OpCode::END_PATH);
-        emit_u8(flags);
+        emit_u16(flags);
     }
 
     void parse_post() {
@@ -976,15 +1324,29 @@ private:
         expect(TokKind::RBrace, "Expected '}' closing post");
     }
 
+    std::string_view expect_string_or_var(const char* err_msg) {
+        if (check(TokKind::String)) {
+            return advance().text;
+        }
+        if (check(TokKind::Ident)) {
+            const Token& id = advance();
+            auto it = string_vars_.find(std::string(id.text));
+            if (it != string_vars_.end()) {
+                return it->second;
+            }
+        }
+        error(err_msg);
+    }
+
     void parse_caption() {
-        const Token& text = expect(TokKind::String, "Expected caption string");
+        std::string_view cap_sv = expect_string_or_var("Expected caption string");
         expect(TokKind::LParen, "Expected '(' before caption timing");
         parse_expr();
         expect(TokKind::DotDot, "Expected '..' in caption timing");
         parse_expr();
         expect(TokKind::RParen, "Expected ')'");
         emit_op(OpCode::CAPTION);
-        emit_u16(add_str(text.text));
+        emit_u16(add_str(cap_sv));
     }
 
     void parse_if() {
@@ -1094,6 +1456,8 @@ private:
             parse_rect_like(false);
         } else if (id.text == "gradient_rect") {
             parse_gradient_rect();
+        } else if (id.text == "radial_gradient") {
+            parse_radial_gradient();
         } else if (id.text == "rounded_rect") {
             parse_rect_like(true);
         } else if (id.text == "circle") {
@@ -1145,34 +1509,41 @@ private:
         if (pt_idx < 3) error("polygon() requires at least 3 (x, y) vertices");
         emit_op(OpCode::PATH_CLOSE);
 
-        uint8_t flags       = PRIM_NONE;
+        uint16_t flags      = PRIM_NONE;
         uint8_t fill_slot   = alloc_temp_local();
         uint8_t stroke_slot = alloc_temp_local();
         uint8_t sw_slot     = alloc_temp_local();
         uint8_t fth_slot    = alloc_temp_local();
-        emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
-        emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
+        uint8_t t0_slot     = alloc_temp_local();
+        uint8_t t1_slot     = alloc_temp_local();
+        uint8_t dash_slot   = alloc_temp_local();
+        uint8_t gap_slot    = alloc_temp_local();
+        uint8_t doff_slot   = alloc_temp_local();
+
+        emit_u32(0);    emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
+        emit_u32(0);    emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
         emit_f32(2.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
         emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t0_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t1_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(dash_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(gap_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(doff_slot);
 
         while (!check(TokKind::RParen) && !check(TokKind::End)) {
-            const Token& key = expect(TokKind::Ident, "Expected style key (fill, stroke, width, feather)");
+            const Token& key = expect(TokKind::Ident, "Expected style key");
             expect(TokKind::Colon, "Expected ':'");
             if (key.text == "fill") {
                 flags |= PRIM_HAS_FILL;
-                parse_color_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
             } else if (key.text == "stroke") {
                 flags |= PRIM_HAS_STROKE;
-                parse_color_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
             } else if (key.text == "width" || key.text == "stroke_width") {
-                parse_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
             } else if (key.text == "feather") {
-                parse_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
-            } else {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+            } else if (!try_parse_stroke_fx_key(key.text, flags, t0_slot, t1_slot, dash_slot, gap_slot, doff_slot)) {
                 error("Unknown polygon style key");
             }
             match(TokKind::Comma);
@@ -1183,8 +1554,13 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(stroke_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sw_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(t0_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(t1_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(dash_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(gap_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(doff_slot);
         emit_op(OpCode::END_PATH);
-        emit_u8(flags);
+        emit_u16(flags);
     }
 
     void parse_bezier() {
@@ -1207,32 +1583,41 @@ private:
         expect(TokKind::RParen, "Expected ')'");
         emit_op(OpCode::PATH_QUAD_TO);
 
-        uint8_t flags       = PRIM_HAS_STROKE;
+        uint16_t flags      = PRIM_HAS_STROKE;
         uint8_t fill_slot   = alloc_temp_local();
         uint8_t stroke_slot = alloc_temp_local();
         uint8_t sw_slot     = alloc_temp_local();
         uint8_t fth_slot    = alloc_temp_local();
+        uint8_t t0_slot     = alloc_temp_local();
+        uint8_t t1_slot     = alloc_temp_local();
+        uint8_t dash_slot   = alloc_temp_local();
+        uint8_t gap_slot    = alloc_temp_local();
+        uint8_t doff_slot   = alloc_temp_local();
+
         emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
         emit_u32(pack_rgba(255, 255, 255, 255)); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
         emit_f32(3.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
         emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t0_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t1_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(dash_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(gap_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(doff_slot);
 
         while (match(TokKind::Comma)) {
-            const Token& key = expect(TokKind::Ident, "Expected 'width', 'color', or 'feather'");
+            const Token& key = expect(TokKind::Ident, "Expected bezier option");
             expect(TokKind::Colon, "Expected ':'");
             if (key.text == "width") {
-                parse_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
             } else if (key.text == "color" || key.text == "stroke") {
-                parse_color_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
             } else if (key.text == "fill") {
                 flags |= PRIM_HAS_FILL;
-                parse_color_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
             } else if (key.text == "feather") {
-                parse_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+            } else if (!try_parse_stroke_fx_key(key.text, flags, t0_slot, t1_slot, dash_slot, gap_slot, doff_slot)) {
+                error("Unknown bezier option: " + std::string(key.text));
             }
         }
         expect(TokKind::RParen, "Expected ')' closing bezier()");
@@ -1241,8 +1626,13 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(stroke_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sw_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(t0_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(t1_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(dash_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(gap_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(doff_slot);
         emit_op(OpCode::END_PATH);
-        emit_u8(flags);
+        emit_u16(flags);
     }
 
     void parse_blit() {
@@ -1409,13 +1799,6 @@ private:
                     i += 2;
                     continue;
                 }
-                if (!lit.empty()) {
-                    TextSegment seg{};
-                    seg.is_expr = false;
-                    seg.str_idx = add_str(lit);
-                    tmpl.segments.push_back(seg);
-                    lit.clear();
-                }
 
                 size_t j = i + 1;
                 int paren_depth = 0;
@@ -1428,9 +1811,6 @@ private:
                 }
                 if (j >= raw.size()) {
                     error("Unclosed '{' in interpolated text() string");
-                }
-                if (tmpl.expr_count >= 32) {
-                    error("text() supports up to 32 interpolated expressions");
                 }
 
                 std::string_view inner = raw.substr(i + 1, j - (i + 1));
@@ -1454,6 +1834,29 @@ private:
 
                 if (expr_sv.empty()) {
                     error("Empty '{}' interpolation placeholder in text()");
+                }
+
+                // Inline string template variables directly as literal text
+                if (trim_view(fmt_sv).empty()) {
+                    auto sv_it = string_vars_.find(std::string(expr_sv));
+                    if (sv_it != string_vars_.end() &&
+                        num_vars_.find(std::string(expr_sv)) == num_vars_.end()) {
+                        lit += sv_it->second;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+
+                if (!lit.empty()) {
+                    TextSegment seg{};
+                    seg.is_expr = false;
+                    seg.str_idx = add_str(lit);
+                    tmpl.segments.push_back(seg);
+                    lit.clear();
+                }
+
+                if (tmpl.expr_count >= 32) {
+                    error("text() supports up to 32 interpolated expressions");
                 }
 
                 compile_sub_expr(expr_sv, line_num);
@@ -1490,18 +1893,19 @@ private:
 
     void parse_text() {
         TempScope temp_scope(*this);
-        const Token& str_tok = expect(TokKind::String, "Expected string literal as first argument to text()");
+        int tok_line = peek().line;
+        std::string_view raw_sv = expect_string_or_var("Expected string literal or var as first argument to text()");
         expect(TokKind::Comma, "Expected ',' after text string");
         parse_expr();
         expect(TokKind::Comma, "Expected ',' after x");
         parse_expr();
 
-        const bool has_braces = (str_tok.text.find('{') != std::string_view::npos) ||
-                                (str_tok.text.find('}') != std::string_view::npos);
+        const bool has_braces = (raw_sv.find('{') != std::string_view::npos) ||
+                                (raw_sv.find('}') != std::string_view::npos);
         uint16_t tmpl_or_str_idx = 0;
         bool     is_formatted     = false;
         if (has_braces) {
-            tmpl_or_str_idx = compile_interpolated_template(str_tok.text, str_tok.line);
+            tmpl_or_str_idx = compile_interpolated_template(raw_sv, tok_line);
             is_formatted = (prog_.text_templates[tmpl_or_str_idx].expr_count > 0);
             if (!is_formatted) {
                 std::string flattened;
@@ -1512,7 +1916,7 @@ private:
                 tmpl_or_str_idx = add_str(flattened);
             }
         } else {
-            tmpl_or_str_idx = add_str(str_tok.text);
+            tmpl_or_str_idx = add_str(raw_sv);
         }
 
         uint8_t size_slot  = alloc_temp_local();
@@ -1629,28 +2033,32 @@ private:
         uint8_t bot_slot = alloc_temp_local();
         uint8_t fth_slot = alloc_temp_local();
         uint8_t pow_slot = alloc_temp_local();
+        uint8_t ang_slot = alloc_temp_local();
+        uint8_t r_slot   = alloc_temp_local();
         emit_u32(pack_rgba(0, 0, 0, 255)); emit_op(OpCode::STORE_LOCAL); emit_u8(top_slot);
         emit_u32(pack_rgba(0, 0, 0, 255)); emit_op(OpCode::STORE_LOCAL); emit_u8(bot_slot);
-        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
-        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(pow_slot);
+        emit_f32(1.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+        emit_f32(1.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(pow_slot);
+        emit_f32(90.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(ang_slot);
+        emit_f32(0.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(r_slot);
 
         while (match(TokKind::Comma)) {
-            const Token& key = expect(TokKind::Ident, "Expected 'top', 'bottom', 'power', or 'feather'");
+            const Token& key = expect(TokKind::Ident, "Expected gradient_rect option");
             expect(TokKind::Colon, "Expected ':'");
-            if (key.text == "top") {
-                parse_color_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(top_slot);
-            } else if (key.text == "bottom") {
-                parse_color_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(bot_slot);
+            if (key.text == "top" || key.text == "start") {
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(top_slot);
+            } else if (key.text == "bottom" || key.text == "end") {
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(bot_slot);
             } else if (key.text == "feather") {
-                parse_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
             } else if (key.text == "power") {
-                parse_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(pow_slot);
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(pow_slot);
+            } else if (key.text == "angle") {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(ang_slot);
+            } else if (key.text == "r") {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(r_slot);
             } else {
-                error("Unknown gradient_rect option");
+                error("Unknown gradient_rect option: " + std::string(key.text));
             }
         }
         expect(TokKind::RParen, "Expected ')' closing gradient_rect()");
@@ -1660,8 +2068,58 @@ private:
         emit_f32(0.0f);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(pow_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(ang_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(r_slot);
         emit_op(OpCode::DRAW_RECT);
         emit_u8(PRIM_HAS_FILL | PRIM_GRADIENT_V);
+    }
+
+    void parse_radial_gradient() {
+        TempScope temp_scope(*this);
+        parse_expr(); expect(TokKind::Comma, "Expected ','");
+        parse_expr(); expect(TokKind::Comma, "Expected ','");
+        if (check(TokKind::Ident) && toks_[idx_ + 1].kind == TokKind::Colon) {
+            expect(TokKind::Ident, "Expected 'r'");
+            expect(TokKind::Colon, "Expected ':'");
+        }
+        parse_expr();
+
+        uint8_t in_slot  = alloc_temp_local();
+        uint8_t out_slot = alloc_temp_local();
+        uint8_t fth_slot = alloc_temp_local();
+        uint8_t pow_slot = alloc_temp_local();
+        emit_u32(pack_rgba(255, 255, 255, 255)); emit_op(OpCode::STORE_LOCAL); emit_u8(in_slot);
+        emit_u32(pack_rgba(0, 0, 0, 255));       emit_op(OpCode::STORE_LOCAL); emit_u8(out_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(pow_slot);
+
+        while (match(TokKind::Comma)) {
+            const Token& key = expect(TokKind::Ident, "Expected radial_gradient option");
+            expect(TokKind::Colon, "Expected ':'");
+            if (key.text == "inner" || key.text == "start") {
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(in_slot);
+            } else if (key.text == "outer" || key.text == "end") {
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(out_slot);
+            } else if (key.text == "feather") {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+            } else if (key.text == "power") {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(pow_slot);
+            } else {
+                error("Unknown radial_gradient option: " + std::string(key.text));
+            }
+        }
+        expect(TokKind::RParen, "Expected ')' closing radial_gradient()");
+
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(in_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(out_slot);
+        emit_f32(0.0f);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(pow_slot);
+        emit_f32(0.0f);
+        emit_f32(0.0f); emit_f32(1.0f);
+        emit_f32(0.0f); emit_f32(0.0f); emit_f32(0.0f);
+        emit_op(OpCode::DRAW_CIRCLE);
+        emit_u16(PRIM_HAS_FILL | PRIM_GRADIENT_R);
     }
 
     void parse_rect_like(bool rounded) {
@@ -1701,7 +2159,11 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(stroke_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sw_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
-        if (!rounded) emit_f32(1.0f);
+        if (!rounded) {
+            emit_f32(1.0f);
+            emit_f32(90.0f);
+            emit_f32(0.0f);
+        }
         emit_op(rounded ? OpCode::DRAW_ROUNDED_RECT : OpCode::DRAW_RECT);
         emit_u8(flags);
     }
@@ -1716,31 +2178,40 @@ private:
         }
         parse_expr();
 
-        uint8_t flags       = PRIM_NONE;
+        uint16_t flags      = PRIM_NONE;
         uint8_t fill_slot   = alloc_temp_local();
         uint8_t stroke_slot = alloc_temp_local();
         uint8_t sw_slot     = alloc_temp_local();
         uint8_t fth_slot    = alloc_temp_local();
         uint8_t aux_slot    = alloc_temp_local();
         uint8_t tex_slot    = alloc_temp_local();
-        emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
-        emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
+        uint8_t t0_slot     = alloc_temp_local();
+        uint8_t t1_slot     = alloc_temp_local();
+        uint8_t dash_slot   = alloc_temp_local();
+        uint8_t gap_slot    = alloc_temp_local();
+        uint8_t doff_slot   = alloc_temp_local();
+
+        emit_u32(0);    emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
+        emit_u32(0);    emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
         emit_f32(2.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
         emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(aux_slot);
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(tex_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t0_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t1_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(dash_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(gap_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(doff_slot);
 
         while (match(TokKind::Comma)) {
             const Token& key = expect(TokKind::Ident, "Expected circle style key");
             expect(TokKind::Colon, "Expected ':'");
             if (key.text == "fill") {
                 flags |= PRIM_HAS_FILL;
-                parse_color_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
             } else if (key.text == "stroke") {
                 flags |= PRIM_HAS_STROKE;
-                parse_color_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
             } else if (key.text == "width" || key.text == "stroke_width") {
                 parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
             } else if (key.text == "feather") {
@@ -1754,7 +2225,7 @@ private:
             } else if (key.text == "tex") {
                 flags |= PRIM_MOON_SURFACE;
                 parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(tex_slot);
-            } else {
+            } else if (!try_parse_stroke_fx_key(key.text, flags, t0_slot, t1_slot, dash_slot, gap_slot, doff_slot)) {
                 error("Unknown circle style attribute: " + std::string(key.text));
             }
         }
@@ -1766,8 +2237,13 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(aux_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(tex_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(t0_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(t1_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(dash_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(gap_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(doff_slot);
         emit_op(OpCode::DRAW_CIRCLE);
-        emit_u8(flags);
+        emit_u16(flags);
     }
 
     void parse_line() {
@@ -1777,25 +2253,36 @@ private:
         parse_expr(); expect(TokKind::Comma, "Expected ','");
         parse_expr();
 
-        uint8_t w_slot   = alloc_temp_local();
-        uint8_t col_slot = alloc_temp_local();
-        uint8_t fth_slot = alloc_temp_local();
+        uint16_t flags    = PRIM_HAS_STROKE;
+        uint8_t w_slot    = alloc_temp_local();
+        uint8_t col_slot  = alloc_temp_local();
+        uint8_t fth_slot  = alloc_temp_local();
+        uint8_t t0_slot   = alloc_temp_local();
+        uint8_t t1_slot   = alloc_temp_local();
+        uint8_t dash_slot = alloc_temp_local();
+        uint8_t gap_slot  = alloc_temp_local();
+        uint8_t doff_slot = alloc_temp_local();
+
         emit_f32(2.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(w_slot);
         emit_u32(pack_rgba(255, 255, 255, 255)); emit_op(OpCode::STORE_LOCAL); emit_u8(col_slot);
         emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t0_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(t1_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(dash_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(gap_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(doff_slot);
 
         while (match(TokKind::Comma)) {
-            const Token& key = expect(TokKind::Ident, "Expected 'width', 'color', or 'feather'");
+            const Token& key = expect(TokKind::Ident, "Expected line option");
             expect(TokKind::Colon, "Expected ':'");
             if (key.text == "width") {
-                parse_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(w_slot);
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(w_slot);
             } else if (key.text == "color" || key.text == "stroke") {
-                parse_color_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(col_slot);
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(col_slot);
             } else if (key.text == "feather") {
-                parse_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+            } else if (!try_parse_stroke_fx_key(key.text, flags, t0_slot, t1_slot, dash_slot, gap_slot, doff_slot)) {
+                error("Unknown line option: " + std::string(key.text));
             }
         }
         expect(TokKind::RParen, "Expected ')'");
@@ -1803,8 +2290,13 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(w_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(col_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(t0_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(t1_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(dash_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(gap_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(doff_slot);
         emit_op(OpCode::DRAW_LINE);
-        emit_u8(PRIM_HAS_STROKE);
+        emit_u16(flags);
     }
 
     bool try_parse_color_fn(std::string_view fn_name) {
@@ -1995,6 +2487,14 @@ private:
             if (check(TokKind::LParen) && try_parse_color_fn(id.text)) {
                 return;
             }
+            if (id.text == "len" && match(TokKind::LParen)) {
+                const Token& arr_tok = expect(TokKind::Ident, "Expected array identifier in len()");
+                expect(TokKind::RParen, "Expected ')'");
+                auto ait = arrays_.find(std::string(arr_tok.text));
+                if (ait == arrays_.end()) error("Undefined array in len(): " + std::string(arr_tok.text));
+                emit_f32(float(prog_.arrays[ait->second].size()));
+                return;
+            }
             if (match(TokKind::LParen)) {
                 int argc = 0;
                 if (!check(TokKind::RParen)) {
@@ -2007,13 +2507,26 @@ private:
                 else if (id.text == "sqrt" && argc == 1)       emit_op(OpCode::SQRT);
                 else if (id.text == "exp" && argc == 1)        emit_op(OpCode::EXP);
                 else if (id.text == "floor" && argc == 1)      emit_op(OpCode::FLOOR);
+                else if (id.text == "rand" && argc == 1)       emit_op(OpCode::RAND1);
                 else if (id.text == "pow" && argc == 2)        emit_op(OpCode::POW);
                 else if (id.text == "min" && argc == 2)        emit_op(OpCode::MIN);
                 else if (id.text == "max" && argc == 2)        emit_op(OpCode::MAX);
                 else if (id.text == "hash" && argc == 2)       emit_op(OpCode::HASH2);
+                else if (id.text == "noise" && argc == 2)      emit_op(OpCode::NOISE2);
+                else if (id.text == "noise" && argc == 3)      emit_op(OpCode::NOISE3);
                 else if (id.text == "clamp" && argc == 3)      emit_op(OpCode::CLAMP);
                 else if (id.text == "smoothstep" && argc == 3) emit_op(OpCode::SMOOTHSTEP);
                 else error("Unknown function or wrong arg count: " + std::string(id.text));
+                return;
+            }
+
+            if (match(TokKind::LBracket)) {
+                auto ait = arrays_.find(std::string(id.text));
+                if (ait == arrays_.end()) error("Undefined array: " + std::string(id.text));
+                parse_expr();
+                expect(TokKind::RBracket, "Expected ']'");
+                emit_op(OpCode::LOAD_ARRAY_ELEM);
+                emit_u16(ait->second);
                 return;
             }
 
@@ -2031,6 +2544,11 @@ private:
             if (it != locals_.end()) {
                 emit_op(OpCode::LOAD_LOCAL);
                 emit_u8(it->second);
+                return;
+            }
+            auto nit = num_vars_.find(std::string(id.text));
+            if (nit != num_vars_.end()) {
+                emit_f32(nit->second);
                 return;
             }
             auto pit = palette_.find(std::string(id.text));
@@ -2058,12 +2576,14 @@ private:
 bool compile_masl(std::string_view source,
                   CompiledProgram& out_program,
                   std::string& out_error,
-                  std::string_view source_path) {
+                  std::string_view source_path,
+                  const std::unordered_map<std::string, std::string>* cli_vars) {
     try {
         CompiledProgram candidate{};
+        candidate.compile_id = g_compile_seq.fetch_add(1, std::memory_order_relaxed);
         Lexer lexer(source);
         auto tokens = lexer.tokenize();
-        Compiler compiler(std::move(tokens), candidate, source_path);
+        Compiler compiler(std::move(tokens), candidate, source_path, cli_vars);
         compiler.parse_program();
         out_program = std::move(candidate);
         return true;
