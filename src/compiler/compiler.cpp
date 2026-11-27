@@ -1771,11 +1771,12 @@ bool compile_masl(std::string_view source,
                   std::string& out_error,
                   std::string_view source_path) {
     try {
-        out_program = CompiledProgram{};
+        CompiledProgram candidate{};
         Lexer lexer(source);
         auto tokens = lexer.tokenize();
-        Compiler compiler(std::move(tokens), out_program, source_path);
+        Compiler compiler(std::move(tokens), candidate, source_path);
         compiler.parse_program();
+        out_program = std::move(candidate);
         return true;
     } catch (const std::exception& ex) {
         out_error = ex.what();

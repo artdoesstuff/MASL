@@ -859,38 +859,53 @@ void OpenGLRenderer::render(const FramePacket& pkt) {
         glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo_);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        return;
+    } else {
+        render_shot_to_target(pkt, pkt.shots[0], scene_fbo_, scene_tex_);
+
+        if (pkt.shot_count == 2 && pkt.transition.type != TransitionType::None) {
+            render_shot_to_target(pkt, pkt.shots[1], shot_b_fbo_, shot_b_tex_);
+
+            glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+            glUseProgram(trans_prog_);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, scene_tex_);
+            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, shot_b_tex_);
+            glUniform1i(glGetUniformLocation(trans_prog_, "uShotA"), 0);
+            glUniform1i(glGetUniformLocation(trans_prog_, "uShotB"), 1);
+            glUniform1i(glGetUniformLocation(trans_prog_, "uType"), static_cast<int>(pkt.transition.type));
+            glUniform1f(glGetUniformLocation(trans_prog_, "uProgress"), pkt.transition.progress);
+            glUniform1f(glGetUniformLocation(trans_prog_, "uAngle"), pkt.transition.angle_rad);
+            glUniform1f(glGetUniformLocation(trans_prog_, "uFeather"), pkt.transition.feather);
+            glUniform4f(glGetUniformLocation(trans_prog_, "uColor"),
+                        ((pkt.transition.color >>  0) & 0xFF) / 255.0f,
+                        ((pkt.transition.color >>  8) & 0xFF) / 255.0f,
+                        ((pkt.transition.color >> 16) & 0xFF) / 255.0f,
+                        ((pkt.transition.color >> 24) & 0xFF) / 255.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+            std::swap(scene_fbo_, ping_fbo_);
+            std::swap(scene_tex_, ping_tex_);
+        }
+
+        if (pkt.has_caption_layer) {
+            draw_layer_cmds(pkt, pkt.caption_layer, pkt.camera.xform);
+
+            glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+            glUseProgram(blend_prog_);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, scene_tex_);
+            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, layer_tex_);
+            glUniform1i(glGetUniformLocation(blend_prog_, "uDst"), 0);
+            glUniform1i(glGetUniformLocation(blend_prog_, "uSrc"), 1);
+            glUniform1i(glGetUniformLocation(blend_prog_, "uBlendMode"), static_cast<int>(pkt.caption_layer.blend));
+            glUniform1f(glGetUniformLocation(blend_prog_, "uOpacity"), pkt.caption_layer.opacity);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+            std::swap(scene_fbo_, ping_fbo_);
+            std::swap(scene_tex_, ping_tex_);
+        }
     }
 
-    render_shot_to_target(pkt, pkt.shots[0], scene_fbo_, scene_tex_);
-
-    if (pkt.shot_count == 2 && pkt.transition.type != TransitionType::None) {
-        render_shot_to_target(pkt, pkt.shots[1], shot_b_fbo_, shot_b_tex_);
-
-        glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
-        glUseProgram(trans_prog_);
-        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, scene_tex_);
-        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, shot_b_tex_);
-        glUniform1i(glGetUniformLocation(trans_prog_, "uShotA"), 0);
-        glUniform1i(glGetUniformLocation(trans_prog_, "uShotB"), 1);
-        glUniform1i(glGetUniformLocation(trans_prog_, "uType"), static_cast<int>(pkt.transition.type));
-        glUniform1f(glGetUniformLocation(trans_prog_, "uProgress"), pkt.transition.progress);
-        glUniform1f(glGetUniformLocation(trans_prog_, "uAngle"), pkt.transition.angle_rad);
-        glUniform1f(glGetUniformLocation(trans_prog_, "uFeather"), pkt.transition.feather);
-        glUniform4f(glGetUniformLocation(trans_prog_, "uColor"),
-                    ((pkt.transition.color >>  0) & 0xFF) / 255.0f,
-                    ((pkt.transition.color >>  8) & 0xFF) / 255.0f,
-                    ((pkt.transition.color >> 16) & 0xFF) / 255.0f,
-                    ((pkt.transition.color >> 24) & 0xFF) / 255.0f);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-        std::swap(scene_fbo_, ping_fbo_);
-        std::swap(scene_tex_, ping_tex_);
-    }
-
-    if (pkt.has_caption_layer) {
-        draw_layer_cmds(pkt, pkt.caption_layer, pkt.camera.xform);
+    if (pkt.has_hud_layer && pkt.hud_layer.cmd_count > 0) {
+        draw_layer_cmds(pkt, pkt.hud_layer, pkt.camera.xform);
 
         glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
         glUseProgram(blend_prog_);
@@ -898,8 +913,8 @@ void OpenGLRenderer::render(const FramePacket& pkt) {
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, layer_tex_);
         glUniform1i(glGetUniformLocation(blend_prog_, "uDst"), 0);
         glUniform1i(glGetUniformLocation(blend_prog_, "uSrc"), 1);
-        glUniform1i(glGetUniformLocation(blend_prog_, "uBlendMode"), static_cast<int>(pkt.caption_layer.blend));
-        glUniform1f(glGetUniformLocation(blend_prog_, "uOpacity"), pkt.caption_layer.opacity);
+        glUniform1i(glGetUniformLocation(blend_prog_, "uBlendMode"), static_cast<int>(pkt.hud_layer.blend));
+        glUniform1f(glGetUniformLocation(blend_prog_, "uOpacity"), pkt.hud_layer.opacity);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
         std::swap(scene_fbo_, ping_fbo_);

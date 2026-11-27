@@ -36,6 +36,17 @@ masl_info_t    masl_get_info(const masl_engine_t* engine);
 uint32_t       masl_get_import_count(const masl_engine_t* engine);
 const char*    masl_get_import_path(const masl_engine_t* engine, uint32_t index);
 
+// Declared asset metadata
+uint32_t       masl_get_asset_count(const masl_engine_t* engine);
+uint32_t       masl_get_asset_slot(const masl_engine_t* engine, uint32_t index);
+const char*    masl_get_asset_path(const masl_engine_t* engine, uint32_t index);
+
+// Shot boundary metadata
+uint32_t       masl_get_shot_count(const masl_engine_t* engine);
+float          masl_get_shot_start_sec(const masl_engine_t* engine, uint32_t index);
+float          masl_get_shot_duration_sec(const masl_engine_t* engine, uint32_t index);
+const char*    masl_get_shot_name(const masl_engine_t* engine, uint32_t index);
+
 // Declared audio track metadata (empty string if none)
 const char*    masl_get_audio_path(const masl_engine_t* engine);
 float          masl_get_audio_offset(const masl_engine_t* engine);
@@ -43,6 +54,23 @@ float          masl_get_audio_offset(const masl_engine_t* engine);
 // Evaluates bytecode at `time_sec` (zero heap allocations).
 const void*    masl_eval_frame(masl_engine_t* engine, float time_sec);
 const char*    masl_get_active_caption(const masl_engine_t* engine);
+
+// Screen-space HUD overlay helpers (appended to active FramePacket via FrameArena; zero heap allocs)
+void           masl_hud_begin(masl_engine_t* engine);
+void           masl_hud_rect(masl_engine_t* engine, float x, float y, float w, float h,
+                             uint32_t fill_rgba, uint32_t stroke_rgba, float stroke_w);
+void           masl_hud_rounded_rect(masl_engine_t* engine, float x, float y, float w, float h, float r,
+                                     uint32_t fill_rgba, uint32_t stroke_rgba, float stroke_w);
+void           masl_hud_circle(masl_engine_t* engine, float cx, float cy, float r,
+                               uint32_t fill_rgba, uint32_t stroke_rgba, float stroke_w);
+void           masl_hud_line(masl_engine_t* engine, float x0, float y0, float x1, float y1,
+                             float width, uint32_t color_rgba);
+void           masl_hud_triangle(masl_engine_t* engine,
+                                 float x0, float y0, float x1, float y1, float x2, float y2,
+                                 uint32_t fill_rgba);
+void           masl_hud_text(masl_engine_t* engine, const char* text,
+                             float x, float y, float size, float align, uint32_t color_rgba);
+void           masl_hud_end(masl_engine_t* engine);
 
 // Default OpenGL 3.3+ Backend (requires active GL context in host app)
 masl_gl_renderer_t* masl_gl_create(uint32_t width, uint32_t height);

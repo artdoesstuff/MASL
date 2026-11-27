@@ -3,7 +3,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <string_view>
 
 namespace masl {
 
@@ -163,47 +162,6 @@ struct PathBuilder {
         cur_y = y1;
     }
 };
-
-void emit_string_glyphs(const FontAtlas& font,
-                        std::string_view text,
-                        float x, float y, float size,
-                        float align, uint32_t color, uint32_t flags,
-                        const float xform[6],
-                        DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds) noexcept {
-    if (text.empty() || size <= 0.0f) return;
-    const float total_w    = font.measure_text(text, size);
-    float       cursor_x   = x - total_w * align;
-    const float baseline_y = y + font.ascent * size;
-    unsigned char prev = 0;
-
-    for (unsigned char ch : text) {
-        if (ch < FontAtlas::FIRST_CHAR || ch >= FontAtlas::FIRST_CHAR + FontAtlas::CHAR_COUNT) {
-            ch = '?';
-        }
-        if (prev != 0) {
-            cursor_x += font.get_kerning(prev, ch, size);
-        }
-        const GlyphMetric& g = font.glyphs[ch - FontAtlas::FIRST_CHAR];
-        if (g.visible && cmd_count < max_cmds) {
-            DrawCmd& c = cmds[cmd_count++];
-            std::memset(&c, 0, sizeof(DrawCmd));
-            c.type       = static_cast<uint32_t>(PrimType::Glyph);
-            c.flags      = flags | PRIM_HAS_FILL;
-            c.fill_color = color;
-            std::memcpy(c.xform, xform, sizeof(c.xform));
-            c.geom[0]    = cursor_x + g.xoff * size;
-            c.geom[1]    = baseline_y + g.yoff * size;
-            c.geom[2]    = g.w * size;
-            c.geom[3]    = g.h * size;
-            c.params[0]  = g.u0;
-            c.params[1]  = g.v0;
-            c.params[2]  = g.u1;
-            c.params[3]  = g.v1;
-        }
-        cursor_x += g.xadvance * size;
-        prev = ch;
-    }
-}
 
 bool eval_shot_slice(const CompiledProgram& prog,
                      const FontAtlas& font,
@@ -637,9 +595,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 float    y       = pop();
                 float    x       = pop();
                 if (!ensure_layer()) return false;
-                emit_string_glyphs(font, prog.str_pool[str_idx], x, y, size, align,
-                                   color, flags, xform_stack[xsp].m,
-                                   cmds, cmd_count, max_cmds);
+                emit_text_glyph_cmds(font, prog.str_pool[str_idx], x, y, size, align,
+                                     color, flags, xform_stack[xsp].m,
+                                     cmds, cmd_count, max_cmds);
                 break;
             }
 
@@ -718,9 +676,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 }
                 buf[pos] = '\0';
 
-                emit_string_glyphs(font, std::string_view(buf, pos), x, y, size, align,
-                                   color, flags, xform_stack[xsp].m,
-                                   cmds, cmd_count, max_cmds);
+                emit_text_glyph_cmds(font, std::string_view(buf, pos), x, y, size, align,
+                                     color, flags, xform_stack[xsp].m,
+                                     cmds, cmd_count, max_cmds);
                 break;
             }
 
@@ -888,6 +846,47 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
 } // namespace
 
+void emit_text_glyph_cmds(const FontAtlas& font,
+                          std::string_view text,
+                          float x, float y, float size,
+                          float align, uint32_t color, uint32_t flags,
+                          const float xform[6],
+                          DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds) noexcept {
+    if (text.empty() || size <= 0.0f) return;
+    const float total_w    = font.measure_text(text, size);
+    float       cursor_x   = x - total_w * align;
+    const float baseline_y = y + font.ascent * size;
+    unsigned char prev = 0;
+
+    for (unsigned char ch : text) {
+        if (ch < FontAtlas::FIRST_CHAR || ch >= FontAtlas::FIRST_CHAR + FontAtlas::CHAR_COUNT) {
+            ch = '?';
+        }
+        if (prev != 0) {
+            cursor_x += font.get_kerning(prev, ch, size);
+        }
+        const GlyphMetric& g = font.glyphs[ch - FontAtlas::FIRST_CHAR];
+        if (g.visible && cmd_count < max_cmds) {
+            DrawCmd& c = cmds[cmd_count++];
+            std::memset(&c, 0, sizeof(DrawCmd));
+            c.type       = static_cast<uint32_t>(PrimType::Glyph);
+            c.flags      = flags | PRIM_HAS_FILL;
+            c.fill_color = color;
+            std::memcpy(c.xform, xform, sizeof(c.xform));
+            c.geom[0]    = cursor_x + g.xoff * size;
+            c.geom[1]    = baseline_y + g.yoff * size;
+            c.geom[2]    = g.w * size;
+            c.geom[3]    = g.h * size;
+            c.params[0]  = g.u0;
+            c.params[1]  = g.v0;
+            c.params[2]  = g.u1;
+            c.params[3]  = g.v1;
+        }
+        cursor_x += g.xadvance * size;
+        prev = ch;
+    }
+}
+
 bool VirtualMachine::eval(const CompiledProgram& prog,
                           const FontAtlas& font,
                           float time_sec,
@@ -911,6 +910,24 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     out_packet.font_atlas_is_sdf  = font.is_sdf ? 1u : 0u;
     out_packet.font_atlas_version = font.version;
 
+    constexpr uint32_t MAX_LAYERS = 128;
+    constexpr uint32_t MAX_POST   = 64;
+
+    DrawCmd*    cmds   = arena.alloc<DrawCmd>(MAX_CMDS);
+    PathSeg*    segs   = arena.alloc<PathSeg>(MAX_SEGS);
+    LayerSlice* layers = arena.alloc<LayerSlice>(MAX_LAYERS);
+    PostPass*   posts  = arena.alloc<PostPass>(MAX_POST);
+
+    if (!cmds || !segs || !layers || !posts) {
+        out_error = "FrameArena capacity exceeded";
+        return false;
+    }
+
+    out_packet.commands      = cmds;
+    out_packet.path_segments = segs;
+    out_packet.layers        = layers;
+    out_packet.post_passes   = posts;
+
     if (prog.shots.empty()) {
         return true;
     }
@@ -923,21 +940,6 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             shot_idx = i;
             break;
         }
-    }
-
-    constexpr uint32_t MAX_CMDS   = 16384;
-    constexpr uint32_t MAX_SEGS   = 16384;
-    constexpr uint32_t MAX_LAYERS = 128;
-    constexpr uint32_t MAX_POST   = 64;
-
-    DrawCmd*    cmds   = arena.alloc<DrawCmd>(MAX_CMDS);
-    PathSeg*    segs   = arena.alloc<PathSeg>(MAX_SEGS);
-    LayerSlice* layers = arena.alloc<LayerSlice>(MAX_LAYERS);
-    PostPass*   posts  = arena.alloc<PostPass>(MAX_POST);
-
-    if (!cmds || !segs || !layers || !posts) {
-        out_error = "FrameArena capacity exceeded";
-        return false;
     }
 
     uint32_t           cmd_count      = 0;
@@ -1028,24 +1030,20 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         bg.geom[3]    = box_h;
         bg.params[0]  = 10.0f;
 
-        emit_string_glyphs(font, *active_cap_str,
-                           float(prog.width) * 0.5f,
-                           box_y + (box_h - text_size) * 0.5f,
-                           text_size, 0.5f,
-                           pack_rgba(246, 243, 236, 255),
-                           PRIM_SCREEN_SPACE,
-                           id.m, cmds, cmd_count, MAX_CMDS);
+        emit_text_glyph_cmds(font, *active_cap_str,
+                             float(prog.width) * 0.5f,
+                             box_y + (box_h - text_size) * 0.5f,
+                             text_size, 0.5f,
+                             pack_rgba(246, 243, 236, 255),
+                             PRIM_SCREEN_SPACE,
+                             id.m, cmds, cmd_count, MAX_CMDS);
 
         capL.cmd_count = cmd_count - capL.cmd_offset;
     }
 
-    out_packet.commands       = cmds;
     out_packet.command_count  = cmd_count;
-    out_packet.path_segments  = segs;
     out_packet.path_seg_count = seg_count;
-    out_packet.layers         = layers;
     out_packet.layer_count    = layer_count;
-    out_packet.post_passes    = posts;
     out_packet.post_count     = post_count;
     return true;
 }

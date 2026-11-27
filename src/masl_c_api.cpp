@@ -4,6 +4,8 @@
 #include "font/masl_font.hpp"
 #include "ir/masl_ir.hpp"
 #include "vm/vm.hpp"
+#include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -14,6 +16,7 @@ struct masl_engine {
     masl::CompiledProgram program;
     masl::FramePacket     packet{};
     std::string           last_error;
+    bool                  hud_active = false;
 
     explicit masl_engine(size_t arena_bytes)
         : arena_storage(arena_bytes > 0 ? arena_bytes : (4 * 1024 * 1024)),
@@ -21,6 +24,23 @@ struct masl_engine {
         masl::build_default_font_atlas(font_atlas);
     }
 };
+
+namespace {
+
+constexpr float kIdXform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+
+masl::DrawCmd* alloc_hud_cmd(masl_engine_t* engine) {
+    if (!engine || !engine->hud_active || !engine->packet.commands) return nullptr;
+    if (engine->packet.command_count >= masl::VirtualMachine::MAX_CMDS) return nullptr;
+    auto* cmds = const_cast<masl::DrawCmd*>(engine->packet.commands);
+    masl::DrawCmd* c = &cmds[engine->packet.command_count++];
+    std::memset(c, 0, sizeof(masl::DrawCmd));
+    std::memcpy(c->xform, kIdXform, sizeof(c->xform));
+    c->feather = 1.0f;
+    return c;
+}
+
+} // namespace
 
 extern "C" {
 
@@ -75,6 +95,41 @@ const char* masl_get_import_path(const masl_engine_t* engine, uint32_t index) {
     return engine->program.imported_files[index].c_str();
 }
 
+uint32_t masl_get_asset_count(const masl_engine_t* engine) {
+    if (!engine) return 0;
+    return static_cast<uint32_t>(engine->program.assets.size());
+}
+
+uint32_t masl_get_asset_slot(const masl_engine_t* engine, uint32_t index) {
+    if (!engine || index >= engine->program.assets.size()) return 0;
+    return engine->program.assets[index].slot_id;
+}
+
+const char* masl_get_asset_path(const masl_engine_t* engine, uint32_t index) {
+    if (!engine || index >= engine->program.assets.size()) return "";
+    return engine->program.assets[index].file_path.c_str();
+}
+
+uint32_t masl_get_shot_count(const masl_engine_t* engine) {
+    if (!engine) return 0;
+    return static_cast<uint32_t>(engine->program.shots.size());
+}
+
+float masl_get_shot_start_sec(const masl_engine_t* engine, uint32_t index) {
+    if (!engine || index >= engine->program.shots.size()) return 0.0f;
+    return engine->program.shots[index].start_sec;
+}
+
+float masl_get_shot_duration_sec(const masl_engine_t* engine, uint32_t index) {
+    if (!engine || index >= engine->program.shots.size()) return 0.0f;
+    return engine->program.shots[index].duration_sec;
+}
+
+const char* masl_get_shot_name(const masl_engine_t* engine, uint32_t index) {
+    if (!engine || index >= engine->program.shots.size()) return "";
+    return engine->program.shots[index].name.c_str();
+}
+
 const char* masl_get_audio_path(const masl_engine_t* engine) {
     if (!engine) return "";
     return engine->program.audio.file_path.c_str();
@@ -87,6 +142,7 @@ float masl_get_audio_offset(const masl_engine_t* engine) {
 
 const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {
     if (!engine) return nullptr;
+    engine->hud_active = false;
     engine->last_error.clear();
     if (!masl::VirtualMachine::eval(engine->program,
                                     engine->font_atlas,
@@ -102,6 +158,124 @@ const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {
 const char* masl_get_active_caption(const masl_engine_t* engine) {
     if (!engine || !engine->packet.active_caption) return "";
     return engine->packet.active_caption;
+}
+
+void masl_hud_begin(masl_engine_t* engine) {
+    if (!engine) return;
+    if (!engine->packet.commands) {
+        engine->packet.commands = engine->arena.alloc<masl::DrawCmd>(masl::VirtualMachine::MAX_CMDS);
+    }
+    if (!engine->packet.path_segments) {
+        engine->packet.path_segments = engine->arena.alloc<masl::PathSeg>(masl::VirtualMachine::MAX_SEGS);
+    }
+    if (!engine->packet.commands) return;
+
+    engine->hud_active = true;
+    engine->packet.has_hud_layer = false;
+    std::memset(&engine->packet.hud_layer, 0, sizeof(masl::LayerSlice));
+    engine->packet.hud_layer.name_hash  = 0x48554431u;
+    engine->packet.hud_layer.blend      = masl::BlendMode::Normal;
+    engine->packet.hud_layer.opacity    = 1.0f;
+    engine->packet.hud_layer.cmd_offset = engine->packet.command_count;
+}
+
+void masl_hud_rect(masl_engine_t* engine, float x, float y, float w, float h,
+                   uint32_t fill_rgba, uint32_t stroke_rgba, float stroke_w) {
+    masl::DrawCmd* c = alloc_hud_cmd(engine);
+    if (!c) return;
+    c->type         = static_cast<uint32_t>(masl::PrimType::Rect);
+    c->flags        = masl::PRIM_SCREEN_SPACE;
+    if ((fill_rgba >> 24) != 0) c->flags |= masl::PRIM_HAS_FILL;
+    if (stroke_w > 0.0f && (stroke_rgba >> 24) != 0) c->flags |= masl::PRIM_HAS_STROKE;
+    c->fill_color   = fill_rgba;
+    c->stroke_color = stroke_rgba;
+    c->geom[0] = x; c->geom[1] = y; c->geom[2] = w; c->geom[3] = h;
+    c->params[1] = stroke_w;
+}
+
+void masl_hud_rounded_rect(masl_engine_t* engine, float x, float y, float w, float h, float r,
+                           uint32_t fill_rgba, uint32_t stroke_rgba, float stroke_w) {
+    masl::DrawCmd* c = alloc_hud_cmd(engine);
+    if (!c) return;
+    c->type         = static_cast<uint32_t>(masl::PrimType::RoundedRect);
+    c->flags        = masl::PRIM_SCREEN_SPACE;
+    if ((fill_rgba >> 24) != 0) c->flags |= masl::PRIM_HAS_FILL;
+    if (stroke_w > 0.0f && (stroke_rgba >> 24) != 0) c->flags |= masl::PRIM_HAS_STROKE;
+    c->fill_color   = fill_rgba;
+    c->stroke_color = stroke_rgba;
+    c->geom[0] = x; c->geom[1] = y; c->geom[2] = w; c->geom[3] = h;
+    c->params[0] = r; c->params[1] = stroke_w;
+}
+
+void masl_hud_circle(masl_engine_t* engine, float cx, float cy, float r,
+                     uint32_t fill_rgba, uint32_t stroke_rgba, float stroke_w) {
+    masl::DrawCmd* c = alloc_hud_cmd(engine);
+    if (!c) return;
+    c->type         = static_cast<uint32_t>(masl::PrimType::Circle);
+    c->flags        = masl::PRIM_SCREEN_SPACE;
+    if ((fill_rgba >> 24) != 0) c->flags |= masl::PRIM_HAS_FILL;
+    if (stroke_w > 0.0f && (stroke_rgba >> 24) != 0) c->flags |= masl::PRIM_HAS_STROKE;
+    c->fill_color   = fill_rgba;
+    c->stroke_color = stroke_rgba;
+    c->geom[0] = cx; c->geom[1] = cy; c->geom[2] = r; c->geom[3] = r;
+    c->params[0] = r; c->params[1] = stroke_w;
+}
+
+void masl_hud_line(masl_engine_t* engine, float x0, float y0, float x1, float y1,
+                   float width, uint32_t color_rgba) {
+    masl::DrawCmd* c = alloc_hud_cmd(engine);
+    if (!c) return;
+    c->type         = static_cast<uint32_t>(masl::PrimType::Line);
+    c->flags        = masl::PRIM_SCREEN_SPACE | masl::PRIM_HAS_STROKE;
+    c->stroke_color = color_rgba;
+    c->geom[0] = x0; c->geom[1] = y0; c->geom[2] = x1; c->geom[3] = y1;
+    c->params[1] = width;
+}
+
+void masl_hud_triangle(masl_engine_t* engine,
+                       float x0, float y0, float x1, float y1, float x2, float y2,
+                       uint32_t fill_rgba) {
+    if (!engine || !engine->hud_active || !engine->packet.path_segments) return;
+    if (engine->packet.path_seg_count + 3 > masl::VirtualMachine::MAX_SEGS) return;
+    masl::DrawCmd* c = alloc_hud_cmd(engine);
+    if (!c) return;
+
+    const uint32_t seg_offset = engine->packet.path_seg_count;
+    auto* segs = const_cast<masl::PathSeg*>(engine->packet.path_segments);
+    segs[seg_offset + 0] = {x0, y0, 0.0f, 0.0f, x1, y1, 0.0f, 0.0f};
+    segs[seg_offset + 1] = {x1, y1, 0.0f, 0.0f, x2, y2, 0.0f, 0.0f};
+    segs[seg_offset + 2] = {x2, y2, 0.0f, 0.0f, x0, y0, 0.0f, 0.0f};
+    engine->packet.path_seg_count += 3;
+
+    c->type       = static_cast<uint32_t>(masl::PrimType::Path);
+    c->flags      = masl::PRIM_SCREEN_SPACE | masl::PRIM_HAS_FILL;
+    c->fill_color = fill_rgba;
+    c->geom[0]    = std::min({x0, x1, x2});
+    c->geom[1]    = std::min({y0, y1, y2});
+    c->geom[2]    = std::max({x0, x1, x2});
+    c->geom[3]    = std::max({y0, y1, y2});
+    c->params[0]  = float(seg_offset);
+    c->params[1]  = 0.0f;
+    c->params[2]  = 3.0f;
+}
+
+void masl_hud_text(masl_engine_t* engine, const char* text,
+                   float x, float y, float size, float align, uint32_t color_rgba) {
+    if (!engine || !engine->hud_active || !engine->packet.commands || !text || !*text) return;
+    auto* cmds = const_cast<masl::DrawCmd*>(engine->packet.commands);
+    masl::emit_text_glyph_cmds(engine->font_atlas,
+                               text, x, y, size, align,
+                               color_rgba, masl::PRIM_SCREEN_SPACE, kIdXform,
+                               cmds, engine->packet.command_count,
+                               masl::VirtualMachine::MAX_CMDS);
+}
+
+void masl_hud_end(masl_engine_t* engine) {
+    if (!engine || !engine->hud_active) return;
+    engine->hud_active = false;
+    engine->packet.hud_layer.cmd_count =
+        engine->packet.command_count - engine->packet.hud_layer.cmd_offset;
+    engine->packet.has_hud_layer = (engine->packet.hud_layer.cmd_count > 0);
 }
 
 masl_gl_renderer_t* masl_gl_create(uint32_t width, uint32_t height) {

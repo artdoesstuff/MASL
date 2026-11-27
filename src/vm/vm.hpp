@@ -5,6 +5,7 @@
 #include "opcodes.hpp"
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace masl {
 
@@ -15,6 +16,8 @@ public:
     static constexpr uint32_t MAX_CALL_DEPTH   = 32;
     static constexpr uint32_t MAX_XFORM_DEPTH  = 32;
     static constexpr uint32_t MAX_INSTRUCTIONS = 200000;
+    static constexpr uint32_t MAX_CMDS         = 16384;
+    static constexpr uint32_t MAX_SEGS         = 16384;
 
     static bool eval(const CompiledProgram& prog,
                      const FontAtlas& font,
@@ -23,5 +26,12 @@ public:
                      FramePacket& out_packet,
                      std::string& out_error);
 };
+
+void emit_text_glyph_cmds(const FontAtlas& font,
+                          std::string_view text,
+                          float x, float y, float size,
+                          float align, uint32_t color, uint32_t flags,
+                          const float xform[6],
+                          DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds) noexcept;
 
 } // namespace masl

@@ -191,6 +191,9 @@ struct FramePacket {
     bool              has_caption_layer;
     const char*       active_caption;
 
+    LayerSlice        hud_layer;
+    bool              has_hud_layer;
+
     const uint8_t*    font_atlas_pixels;
     uint32_t          font_atlas_w;
     uint32_t          font_atlas_h;
