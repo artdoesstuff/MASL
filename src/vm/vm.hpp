@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../font/masl_font.hpp"
 #include "../ir/masl_ir.hpp"
 #include "opcodes.hpp"
 #include <cstdint>
@@ -16,6 +17,7 @@ public:
     static constexpr uint32_t MAX_INSTRUCTIONS = 200000;
 
     static bool eval(const CompiledProgram& prog,
+                     const FontAtlas& font,
                      float time_sec,
                      FrameArena& arena,
                      FramePacket& out_packet,

@@ -27,13 +27,15 @@ private:
     uint32_t width_  = 0;
     uint32_t height_ = 0;
 
-    uint32_t empty_vao_    = 0;
-    uint32_t cmd_tbo_buf_  = 0;
-    uint32_t cmd_tbo_tex_  = 0;
-    uint32_t seg_tbo_buf_  = 0;
-    uint32_t seg_tbo_tex_  = 0;
-    uint32_t font_tex_     = 0;
-    uint32_t fallback_tex_ = 0;
+    uint32_t empty_vao_             = 0;
+    uint32_t cmd_tbo_buf_           = 0;
+    uint32_t cmd_tbo_tex_           = 0;
+    uint32_t seg_tbo_buf_           = 0;
+    uint32_t seg_tbo_tex_           = 0;
+    uint32_t font_tex_              = 0;
+    uint64_t uploaded_font_version_ = 0;
+    bool     font_is_sdf_           = false;
+    uint32_t fallback_tex_          = 0;
     uint32_t asset_textures_[MAX_ASSETS]{};
 
     uint32_t sdf_prog_   = 0;
@@ -46,7 +48,8 @@ private:
     uint32_t shot_b_fbo_ = 0, shot_b_tex_ = 0;
     uint32_t ping_fbo_   = 0, ping_tex_   = 0;
 
-    void create_font_atlas();
+    void create_fallback_font_atlas();
+    void sync_font_atlas_if_needed(const FramePacket& pkt);
     void rebuild_targets();
     void destroy_targets();
 

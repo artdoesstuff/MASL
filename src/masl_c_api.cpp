@@ -1,6 +1,7 @@
 #include "masl.h"
 #include "backends/gl/masl_gl.hpp"
 #include "compiler/compiler.hpp"
+#include "font/masl_font.hpp"
 #include "ir/masl_ir.hpp"
 #include "vm/vm.hpp"
 #include <string>
@@ -9,13 +10,16 @@
 struct masl_engine {
     std::vector<uint8_t>  arena_storage;
     masl::FrameArena      arena;
+    masl::FontAtlas       font_atlas;
     masl::CompiledProgram program;
     masl::FramePacket     packet{};
     std::string           last_error;
 
     explicit masl_engine(size_t arena_bytes)
         : arena_storage(arena_bytes > 0 ? arena_bytes : (4 * 1024 * 1024)),
-          arena(arena_storage.data(), arena_storage.size()) {}
+          arena(arena_storage.data(), arena_storage.size()) {
+        masl::build_default_font_atlas(font_atlas);
+    }
 };
 
 extern "C" {
@@ -57,6 +61,7 @@ const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {
     if (!engine) return nullptr;
     engine->last_error.clear();
     if (!masl::VirtualMachine::eval(engine->program,
+                                    engine->font_atlas,
                                     time_sec,
                                     engine->arena,
                                     engine->packet,

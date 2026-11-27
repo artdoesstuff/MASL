@@ -123,44 +123,49 @@ struct PathBuilder {
     }
 };
 
-void emit_string_glyphs(const std::string& text,
+void emit_string_glyphs(const FontAtlas& font,
+                        const std::string& text,
                         float x, float y, float size,
                         float align, uint32_t color, uint32_t flags,
                         const float xform[6],
                         DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds) noexcept {
     if (text.empty() || size <= 0.0f) return;
-    const float glyph_w = size * 0.72f;
-    const float glyph_h = size;
-    const float advance = size * 0.78f;
-    const float total_w = float(text.size()) * advance;
-    float cursor_x = x - total_w * align;
+    const float total_w    = font.measure_text(text, size);
+    float       cursor_x   = x - total_w * align;
+    const float baseline_y = y + font.ascent * size;
+    unsigned char prev = 0;
 
     for (unsigned char ch : text) {
-        if (ch > 32 && ch <= 126 && cmd_count < max_cmds) {
-            uint32_t idx = ch - 32;
-            uint32_t col = idx % 16;
-            uint32_t row = idx / 16;
-
+        if (ch < FontAtlas::FIRST_CHAR || ch >= FontAtlas::FIRST_CHAR + FontAtlas::CHAR_COUNT) {
+            ch = '?';
+        }
+        if (prev != 0) {
+            cursor_x += font.get_kerning(prev, ch, size);
+        }
+        const GlyphMetric& g = font.glyphs[ch - FontAtlas::FIRST_CHAR];
+        if (g.visible && cmd_count < max_cmds) {
             DrawCmd& c = cmds[cmd_count++];
             std::memset(&c, 0, sizeof(DrawCmd));
             c.type       = static_cast<uint32_t>(PrimType::Glyph);
             c.flags      = flags | PRIM_HAS_FILL;
             c.fill_color = color;
             std::memcpy(c.xform, xform, sizeof(c.xform));
-            c.geom[0]    = cursor_x;
-            c.geom[1]    = y;
-            c.geom[2]    = glyph_w;
-            c.geom[3]    = glyph_h;
-            c.params[0]  = float(col * 8) / 128.0f;
-            c.params[1]  = float(row * 8) / 48.0f;
-            c.params[2]  = float((col + 1) * 8) / 128.0f;
-            c.params[3]  = float((row + 1) * 8) / 48.0f;
+            c.geom[0]    = cursor_x + g.xoff * size;
+            c.geom[1]    = baseline_y + g.yoff * size;
+            c.geom[2]    = g.w * size;
+            c.geom[3]    = g.h * size;
+            c.params[0]  = g.u0;
+            c.params[1]  = g.v0;
+            c.params[2]  = g.u1;
+            c.params[3]  = g.v1;
         }
-        cursor_x += advance;
+        cursor_x += g.xadvance * size;
+        prev = ch;
     }
 }
 
 bool eval_shot_slice(const CompiledProgram& prog,
+                     const FontAtlas& font,
                      const ShotDef& shot,
                      float global_time,
                      uint32_t frame_index,
@@ -577,7 +582,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 float    y       = pop();
                 float    x       = pop();
                 if (!ensure_layer()) return false;
-                emit_string_glyphs(prog.str_pool[str_idx], x, y, size, align,
+                emit_string_glyphs(font, prog.str_pool[str_idx], x, y, size, align,
                                    color, flags, xform_stack[xsp].m,
                                    cmds, cmd_count, max_cmds);
                 break;
@@ -748,6 +753,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 } // namespace
 
 bool VirtualMachine::eval(const CompiledProgram& prog,
+                          const FontAtlas& font,
                           float time_sec,
                           FrameArena& arena,
                           FramePacket& out_packet,
@@ -762,6 +768,12 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     out_packet.camera.zoom = 1.0f;
     Mat2D id = Mat2D::identity();
     std::memcpy(out_packet.camera.xform, id.m, sizeof(id.m));
+
+    out_packet.font_atlas_pixels  = font.pixels.empty() ? nullptr : font.pixels.data();
+    out_packet.font_atlas_w       = font.width;
+    out_packet.font_atlas_h       = font.height;
+    out_packet.font_atlas_is_sdf  = font.is_sdf ? 1u : 0u;
+    out_packet.font_atlas_version = font.version;
 
     if (prog.shots.empty()) {
         return true;
@@ -801,7 +813,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     const ShotDef& shot_a     = prog.shots[shot_idx];
     const float    shot_a_end = shot_a.start_sec + shot_a.duration_sec;
 
-    if (!eval_shot_slice(prog, shot_a, out_packet.time_sec, out_packet.frame_index,
+    if (!eval_shot_slice(prog, font, shot_a, out_packet.time_sec, out_packet.frame_index,
                          cmds, cmd_count, MAX_CMDS,
                          segs, seg_count, MAX_SEGS,
                          layers, layer_count, MAX_LAYERS,
@@ -824,7 +836,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             const std::string* cap_b  = nullptr;
 
             float shot_b_eval_time = shot_b.start_sec + (out_packet.time_sec - trans_start);
-            if (!eval_shot_slice(prog, shot_b, shot_b_eval_time, out_packet.frame_index,
+            if (!eval_shot_slice(prog, font, shot_b, shot_b_eval_time, out_packet.frame_index,
                                  cmds, cmd_count, MAX_CMDS,
                                  segs, seg_count, MAX_SEGS,
                                  layers, layer_count, MAX_LAYERS,
@@ -859,12 +871,12 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         capL.opacity    = 1.0f;
         capL.cmd_offset = cmd_count;
 
-        const float text_size = std::max(20.0f, float(prog.height) * 0.032f);
-        const float box_w     = std::min(float(prog.width) * 0.86f,
-                                         float(active_cap_str->size()) * (text_size * 0.78f) + 48.0f);
-        const float box_h     = text_size + 26.0f;
-        const float box_x     = (float(prog.width) - box_w) * 0.5f;
-        const float box_y     = float(prog.height) - box_h - std::max(28.0f, float(prog.height) * 0.045f);
+        const float text_size  = std::max(20.0f, float(prog.height) * 0.032f);
+        const float measured_w = font.measure_text(*active_cap_str, text_size);
+        const float box_w      = std::min(float(prog.width) * 0.86f, measured_w + 48.0f);
+        const float box_h      = text_size + 26.0f;
+        const float box_x      = (float(prog.width) - box_w) * 0.5f;
+        const float box_y      = float(prog.height) - box_h - std::max(28.0f, float(prog.height) * 0.045f);
 
         DrawCmd& bg = cmds[cmd_count++];
         std::memset(&bg, 0, sizeof(DrawCmd));
@@ -878,7 +890,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         bg.geom[3]    = box_h;
         bg.params[0]  = 10.0f;
 
-        emit_string_glyphs(*active_cap_str,
+        emit_string_glyphs(font, *active_cap_str,
                            float(prog.width) * 0.5f,
                            box_y + (box_h - text_size) * 0.5f,
                            text_size, 0.5f,

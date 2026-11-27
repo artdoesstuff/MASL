@@ -1,7 +1,9 @@
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+
 #include "masl_gl.hpp"
 #include <algorithm>
 #include <cstdio>
-#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +35,7 @@
   #define GL_FRAMEBUFFER 0x8D40
   #define GL_COLOR_ATTACHMENT0 0x8CE0
   #define GL_CLAMP_TO_EDGE 0x812F
+  #define GL_LINEAR_MIPMAP_LINEAR 0x2703
   #define GL_TEXTURE0 0x84C0
   #define GL_TEXTURE1 0x84C1
   #define GL_TEXTURE2 0x84C2
@@ -68,7 +71,8 @@
     X(void, glFramebufferTexture2D, (GLenum target, GLenum att, GLenum textarget, GLuint tex, GLint level)) \
     X(void, glActiveTexture, (GLenum texture)) \
     X(void, glBlendFuncSeparate, (GLenum sRGB, GLenum dRGB, GLenum sA, GLenum dA)) \
-    X(void, glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei instancecount))
+    X(void, glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei instancecount)) \
+    X(void, glGenerateMipmap, (GLenum target))
 
   #define DECL_GL(ret, name, args) typedef ret (APIENTRY *PFN_##name) args; static PFN_##name name = nullptr;
   MASL_GL_FUNCS(DECL_GL)
@@ -86,7 +90,7 @@ namespace masl {
 
 namespace {
 
-constexpr uint8_t kFont8x8[95][8] = {
+constexpr uint8_t kFallbackFont8x8[95][8] = {
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, {0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00},
     {0x6C,0x6C,0x24,0x00,0x00,0x00,0x00,0x00}, {0x6C,0xFE,0x6C,0x6C,0xFE,0x6C,0x00,0x00},
     {0x18,0x7E,0xC0,0x7C,0x06,0xFC,0x18,0x00}, {0xC6,0xCC,0x18,0x30,0x66,0xC6,0x00,0x00},
@@ -235,6 +239,7 @@ void main() {
 const char* kSdfPrimFS = R"GLSL(
 #version 330 core
 uniform sampler2D     uFontAtlas;
+uniform int           uFontIsSdf;
 uniform sampler2D     uBlitTex;
 uniform samplerBuffer uPathSegs;
 
@@ -310,7 +315,12 @@ int wind_line(vec2 a, vec2 b, vec2 p) {
 
 void main() {
     if (vType == 5u) {
-        float alpha = texture(uFontAtlas, vUV).r;
+        float sampleVal = texture(uFontAtlas, vUV).r;
+        float alpha = sampleVal;
+        if (uFontIsSdf != 0) {
+            float w = clamp(fwidth(sampleVal) * 0.55, 0.001, 0.42);
+            alpha = smoothstep(0.5 - w, 0.5 + w, sampleVal);
+        }
         if (alpha <= 0.01) discard;
         oColor = vec4(vFillCol.rgb, vFillCol.a * alpha);
         return;
@@ -543,100 +553,6 @@ void make_fbo(uint32_t w, uint32_t h, uint32_t& fbo, uint32_t& tex) {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 }
 
-bool decode_tga_or_ppm(const char* path, uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_rgba) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (data.size() < 12) return false;
-
-    if (data[0] == 'P' && data[1] == '6' && (data[2] == '\n' || data[2] == '\r' || data[2] == ' ')) {
-        size_t pos = 2;
-        auto next_int = [&]() -> int {
-            while (pos < data.size()) {
-                if (data[pos] == '#') { while (pos < data.size() && data[pos] != '\n') ++pos; }
-                else if (data[pos] <= ' ') ++pos;
-                else break;
-            }
-            int v = 0;
-            while (pos < data.size() && data[pos] >= '0' && data[pos] <= '9') {
-                v = v * 10 + (data[pos++] - '0');
-            }
-            return v;
-        };
-        int w = next_int(), h = next_int(), maxv = next_int();
-        if (w <= 0 || h <= 0 || maxv <= 0 || pos >= data.size()) return false;
-        ++pos;
-        size_t rgb_bytes = size_t(w) * size_t(h) * 3;
-        if (pos + rgb_bytes > data.size()) return false;
-        out_w = uint32_t(w);
-        out_h = uint32_t(h);
-        out_rgba.resize(size_t(w) * size_t(h) * 4);
-        for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
-            out_rgba[i * 4 + 0] = data[pos + i * 3 + 0];
-            out_rgba[i * 4 + 1] = data[pos + i * 3 + 1];
-            out_rgba[i * 4 + 2] = data[pos + i * 3 + 2];
-            out_rgba[i * 4 + 3] = 255;
-        }
-        return true;
-    }
-
-    if (data.size() < 18) return false;
-    uint8_t id_len   = data[0];
-    uint8_t img_type = data[2];
-    uint16_t w       = uint16_t(data[12]) | (uint16_t(data[13]) << 8);
-    uint16_t h       = uint16_t(data[14]) | (uint16_t(data[15]) << 8);
-    uint8_t bpp      = data[16];
-    uint8_t desc     = data[17];
-    if ((img_type != 2 && img_type != 10) || (bpp != 24 && bpp != 32) || w == 0 || h == 0) return false;
-
-    size_t bytes_pp = bpp / 8;
-    size_t src_pos  = 18 + id_len;
-    size_t px_count = size_t(w) * size_t(h);
-    out_w = w;
-    out_h = h;
-    out_rgba.resize(px_count * 4);
-
-    bool top_origin = (desc & 0x20) != 0;
-    auto write_px = [&](size_t idx, const uint8_t* bgra) {
-        size_t x = idx % w;
-        size_t y = idx / w;
-        size_t dst_y = top_origin ? y : (size_t(h) - 1 - y);
-        size_t dst = (dst_y * w + x) * 4;
-        out_rgba[dst + 0] = bgra[2];
-        out_rgba[dst + 1] = bgra[1];
-        out_rgba[dst + 2] = bgra[0];
-        out_rgba[dst + 3] = (bytes_pp == 4) ? bgra[3] : 255;
-    };
-
-    if (img_type == 2) {
-        if (src_pos + px_count * bytes_pp > data.size()) return false;
-        for (size_t i = 0; i < px_count; ++i) {
-            write_px(i, &data[src_pos + i * bytes_pp]);
-        }
-        return true;
-    }
-
-    size_t idx = 0;
-    while (idx < px_count && src_pos < data.size()) {
-        uint8_t pkt = data[src_pos++];
-        size_t run = size_t(pkt & 0x7F) + 1;
-        if (pkt & 0x80) {
-            if (src_pos + bytes_pp > data.size()) return false;
-            for (size_t k = 0; k < run && idx < px_count; ++k, ++idx) {
-                write_px(idx, &data[src_pos]);
-            }
-            src_pos += bytes_pp;
-        } else {
-            if (src_pos + run * bytes_pp > data.size()) return false;
-            for (size_t k = 0; k < run && idx < px_count; ++k, ++idx) {
-                write_px(idx, &data[src_pos + k * bytes_pp]);
-            }
-            src_pos += run * bytes_pp;
-        }
-    }
-    return idx == px_count;
-}
-
 } // namespace
 
 OpenGLRenderer::OpenGLRenderer(uint32_t width, uint32_t height)
@@ -663,7 +579,7 @@ OpenGLRenderer::OpenGLRenderer(uint32_t width, uint32_t height)
     post_prog_  = compile_program(kFullScreenVS, kPostFS);
     trans_prog_ = compile_program(kFullScreenVS, kTransitionFS);
 
-    create_font_atlas();
+    create_fallback_font_atlas();
     rebuild_targets();
 }
 
@@ -693,7 +609,8 @@ bool OpenGLRenderer::upload_image_rgba(uint32_t asset_id, uint32_t width, uint32
     glBindTexture(GL_TEXTURE_2D, asset_textures_[asset_id]);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -701,16 +618,22 @@ bool OpenGLRenderer::upload_image_rgba(uint32_t asset_id, uint32_t width, uint32
 }
 
 bool OpenGLRenderer::load_image_file(uint32_t asset_id, const char* file_path) {
-    if (!file_path) return false;
-    uint32_t w = 0, h = 0;
-    std::vector<uint8_t> rgba;
-    if (!decode_tga_or_ppm(file_path, w, h, rgba)) {
+    if (!file_path || asset_id >= MAX_ASSETS) return false;
+    int w = 0, h = 0, channels = 0;
+    stbi_set_flip_vertically_on_load(0);
+    uint8_t* pixels = stbi_load(file_path, &w, &h, &channels, 4);
+    if (!pixels || w <= 0 || h <= 0) {
+        if (pixels) stbi_image_free(pixels);
+        std::fprintf(stderr, "[MASL GL] Failed to load image '%s': %s\n",
+                     file_path, stbi_failure_reason() ? stbi_failure_reason() : "unknown error");
         return false;
     }
-    return upload_image_rgba(asset_id, w, h, rgba.data());
+    bool ok = upload_image_rgba(asset_id, static_cast<uint32_t>(w), static_cast<uint32_t>(h), pixels);
+    stbi_image_free(pixels);
+    return ok;
 }
 
-void OpenGLRenderer::create_font_atlas() {
+void OpenGLRenderer::create_fallback_font_atlas() {
     constexpr uint32_t ATLAS_W = 128;
     constexpr uint32_t ATLAS_H = 48;
     uint8_t pixels[ATLAS_W * ATLAS_H] = {};
@@ -719,7 +642,7 @@ void OpenGLRenderer::create_font_atlas() {
         uint32_t gx = (g % 16) * 8;
         uint32_t gy = (g / 16) * 8;
         for (uint32_t row = 0; row < 8; ++row) {
-            uint8_t bits = kFont8x8[g][row];
+            uint8_t bits = kFallbackFont8x8[g][row];
             for (uint32_t col = 0; col < 8; ++col) {
                 if (bits & (0x80u >> col)) {
                     pixels[(gy + row) * ATLAS_W + (gx + col)] = 255;
@@ -736,6 +659,32 @@ void OpenGLRenderer::create_font_atlas() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    font_is_sdf_ = false;
+    uploaded_font_version_ = 0;
+}
+
+void OpenGLRenderer::sync_font_atlas_if_needed(const FramePacket& pkt) {
+    if (!pkt.font_atlas_pixels || pkt.font_atlas_w == 0 || pkt.font_atlas_h == 0) {
+        return;
+    }
+    if (pkt.font_atlas_version == uploaded_font_version_) {
+        return;
+    }
+
+    glBindTexture(GL_TEXTURE_2D, font_tex_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8,
+                 static_cast<GLsizei>(pkt.font_atlas_w),
+                 static_cast<GLsizei>(pkt.font_atlas_h),
+                 0, GL_RED, GL_UNSIGNED_BYTE, pkt.font_atlas_pixels);
+    const GLint filt = pkt.font_atlas_is_sdf ? GL_LINEAR : GL_NEAREST;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    font_is_sdf_ = (pkt.font_atlas_is_sdf != 0);
+    uploaded_font_version_ = pkt.font_atlas_version;
 }
 
 void OpenGLRenderer::rebuild_targets() {
@@ -785,6 +734,7 @@ void OpenGLRenderer::draw_layer_cmds(const FramePacket& pkt,
     glUseProgram(sdf_prog_);
     glUniform1i(glGetUniformLocation(sdf_prog_, "uCommands"), 0);
     glUniform1i(glGetUniformLocation(sdf_prog_, "uFontAtlas"), 1);
+    glUniform1i(glGetUniformLocation(sdf_prog_, "uFontIsSdf"), font_is_sdf_ ? 1 : 0);
     glUniform1i(glGetUniformLocation(sdf_prog_, "uPathSegs"), 2);
     glUniform1i(glGetUniformLocation(sdf_prog_, "uBlitTex"), 3);
     glUniform2f(glGetUniformLocation(sdf_prog_, "uResolution"), float(width_), float(height_));
@@ -877,6 +827,8 @@ void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
 void OpenGLRenderer::render(const FramePacket& pkt) {
     glViewport(0, 0, width_, height_);
     glBindVertexArray(empty_vao_);
+
+    sync_font_atlas_if_needed(pkt);
 
     if (pkt.command_count > 0) {
         glBindBuffer(GL_TEXTURE_BUFFER, cmd_tbo_buf_);

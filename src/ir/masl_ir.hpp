@@ -190,6 +190,12 @@ struct FramePacket {
     LayerSlice        caption_layer;
     bool              has_caption_layer;
     const char*       active_caption;
+
+    const uint8_t*    font_atlas_pixels;
+    uint32_t          font_atlas_w;
+    uint32_t          font_atlas_h;
+    uint32_t          font_atlas_is_sdf;
+    uint64_t          font_atlas_version;
 };
 
 } // namespace masl
