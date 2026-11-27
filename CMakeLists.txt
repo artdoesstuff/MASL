@@ -1,0 +1,68 @@
+cmake_minimum_required(VERSION 3.16)
+project(melovio VERSION 0.2.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+find_package(OpenGL REQUIRED)
+include(FetchContent)
+
+FetchContent_Declare(
+    stb
+    GIT_REPOSITORY https://github.com/nothings/stb.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(stb)
+
+add_library(melovio STATIC
+    src/masl_c_api.cpp
+    src/compiler/compiler.cpp
+    src/font/masl_font.cpp
+    src/vm/vm.cpp
+    src/backends/gl/masl_gl.cpp
+)
+
+target_include_directories(melovio
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${stb_SOURCE_DIR}
+)
+
+target_link_libraries(melovio PUBLIC OpenGL::GL)
+
+if(UNIX AND NOT APPLE)
+    target_link_libraries(melovio PUBLIC dl pthread)
+endif()
+
+option(MASL_BUILD_PLAYER "Build the GLFW live-reload player" ON)
+option(MASL_BUILD_TOOLS  "Build the headless CLI exporter"   ON)
+
+if(MASL_BUILD_PLAYER OR MASL_BUILD_TOOLS)
+    find_package(glfw3 3.3 QUIET)
+    if(NOT glfw3_FOUND)
+        FetchContent_Declare(
+            glfw
+            GIT_REPOSITORY https://github.com/glfw/glfw.git
+            GIT_TAG 3.4
+            GIT_SHALLOW TRUE
+        )
+        set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+        set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        FetchContent_MakeAvailable(glfw)
+    endif()
+endif()
+
+if(MASL_BUILD_PLAYER)
+    add_executable(masl_player examples/masl_player.cpp)
+    target_link_libraries(masl_player PRIVATE melovio glfw)
+endif()
+
+if(MASL_BUILD_TOOLS)
+    add_executable(masl_export tools/masl_export.cpp)
+    target_link_libraries(masl_export PRIVATE melovio glfw)
+endif()

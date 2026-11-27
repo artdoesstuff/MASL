@@ -25,8 +25,16 @@ masl_engine_t* masl_create(size_t frame_arena_bytes);
 void           masl_destroy(masl_engine_t* engine);
 
 bool           masl_compile(masl_engine_t* engine, const char* source, size_t length);
+bool           masl_compile_with_path(masl_engine_t* engine,
+                                      const char* source,
+                                      size_t length,
+                                      const char* file_path);
 const char*    masl_get_error(const masl_engine_t* engine);
 masl_info_t    masl_get_info(const masl_engine_t* engine);
+
+// Resolved file paths imported during compilation
+uint32_t       masl_get_import_count(const masl_engine_t* engine);
+const char*    masl_get_import_path(const masl_engine_t* engine, uint32_t index);
 
 // Evaluates bytecode at `time_sec` (zero heap allocations).
 const void*    masl_eval_frame(masl_engine_t* engine, float time_sec);
@@ -43,7 +51,7 @@ bool                masl_gl_upload_image_rgba(masl_gl_renderer_t* gl,
                                               uint32_t height,
                                               const uint8_t* rgba_pixels);
 
-// Load an uncompressed/RLE .tga or binary P6 .ppm image from disk into an asset slot
+// Load an image file (.png, .jpg, .bmp, .tga, etc.) from disk into an asset slot
 bool                masl_gl_load_image_file(masl_gl_renderer_t* gl,
                                             uint32_t asset_id,
                                             const char* file_path);

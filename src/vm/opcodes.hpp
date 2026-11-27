@@ -52,6 +52,7 @@ enum class OpCode : uint8_t {
     DRAW_CIRCLE,       // [u8 flags] -> pops (cx, cy, r, fill, stroke, stroke_w)
     DRAW_LINE,         // [u8 flags] -> pops (x0, y0, x1, y1, width, color)
     DRAW_TEXT,         // [u16 str_idx, u8 flags] -> pops (x, y, size, color, align)
+    DRAW_TEXT_FMT,     // [u16 tmpl_idx, u8 flags] -> pops (x, y, expr_0..expr_{k-1}, size, color, align)
     DRAW_BLIT,         // [u8 flags] -> pops (asset_id, x, y, w, h, u0, v0, u1, v1, tint)
 
     // Vector Paths (polygons & quadratic/cubic Beziers)
@@ -75,7 +76,10 @@ enum class EaseType : uint8_t {
     SineIn, SineOut, SineInOut,
     QuadIn, QuadOut, QuadInOut,
     CubicIn, CubicOut, CubicInOut,
-    QuintIn, QuintOut, QuintInOut
+    QuintIn, QuintOut, QuintInOut,
+    BackOut, BackInOut,
+    ElasticOut,
+    BounceOut
 };
 
 enum class TransitionMode : uint8_t {
@@ -117,19 +121,35 @@ struct AssetDef {
     std::string file_path;
 };
 
+struct TextSegment {
+    bool     is_expr   = false;
+    uint16_t str_idx   = 0;
+    uint8_t  fmt_kind  = 0; // 0 = auto (%.6g), 1 = fixed (%.*f), 2 = int (%lld)
+    uint8_t  precision = 0;
+    uint8_t  width     = 0;
+    bool     zero_pad  = false;
+};
+
+struct TextTemplate {
+    uint8_t                  expr_count = 0;
+    std::vector<TextSegment> segments;
+};
+
 struct CompiledProgram {
     uint32_t width  = 1920;
     uint32_t height = 1080;
     float    fps    = 60.0f;
 
-    std::vector<uint8_t>     code;
-    std::vector<float>       f32_pool;
-    std::vector<uint32_t>    u32_pool;
-    std::vector<std::string> str_pool;
+    std::vector<uint8_t>      code;
+    std::vector<float>        f32_pool;
+    std::vector<uint32_t>     u32_pool;
+    std::vector<std::string>  str_pool;
+    std::vector<TextTemplate> text_templates;
 
-    std::vector<AssetDef>    assets;
-    std::vector<RigDef>      rigs;
-    std::vector<ShotDef>     shots;
+    std::vector<AssetDef>     assets;
+    std::vector<RigDef>       rigs;
+    std::vector<ShotDef>      shots;
+    std::vector<std::string>  imported_files;
 
     float total_duration() const noexcept {
         if (shots.empty()) return 0.0f;

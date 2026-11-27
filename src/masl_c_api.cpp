@@ -33,11 +33,19 @@ void masl_destroy(masl_engine_t* engine) {
 }
 
 bool masl_compile(masl_engine_t* engine, const char* source, size_t length) {
+    return masl_compile_with_path(engine, source, length, nullptr);
+}
+
+bool masl_compile_with_path(masl_engine_t* engine,
+                            const char* source,
+                            size_t length,
+                            const char* file_path) {
     if (!engine || !source) return false;
     engine->last_error.clear();
     return masl::compile_masl(std::string_view(source, length),
                               engine->program,
-                              engine->last_error);
+                              engine->last_error,
+                              file_path ? std::string_view(file_path) : std::string_view{});
 }
 
 const char* masl_get_error(const masl_engine_t* engine) {
@@ -55,6 +63,16 @@ masl_info_t masl_get_info(const masl_engine_t* engine) {
     info.shot_count         = static_cast<uint32_t>(engine->program.shots.size());
     info.asset_count        = static_cast<uint32_t>(engine->program.assets.size());
     return info;
+}
+
+uint32_t masl_get_import_count(const masl_engine_t* engine) {
+    if (!engine) return 0;
+    return static_cast<uint32_t>(engine->program.imported_files.size());
+}
+
+const char* masl_get_import_path(const masl_engine_t* engine, uint32_t index) {
+    if (!engine || index >= engine->program.imported_files.size()) return "";
+    return engine->program.imported_files[index].c_str();
 }
 
 const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {

@@ -1,7 +1,9 @@
 #include "vm.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <string_view>
 
 namespace masl {
 
@@ -25,6 +27,44 @@ inline float eval_ease(EaseType type, float t) noexcept {
         case EaseType::QuintIn:    return t * t * t * t * t;
         case EaseType::QuintOut:   return 1.0f - std::pow(1.0f - t, 5.0f);
         case EaseType::QuintInOut: return t < 0.5f ? 16.0f * t * t * t * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 5.0f) * 0.5f;
+        case EaseType::BackOut: {
+            constexpr float c1 = 1.70158f;
+            constexpr float c3 = c1 + 1.0f;
+            const float u = t - 1.0f;
+            return 1.0f + c3 * u * u * u + c1 * u * u;
+        }
+        case EaseType::BackInOut: {
+            constexpr float c1 = 1.70158f;
+            constexpr float c2 = c1 * 1.525f;
+            if (t < 0.5f) {
+                const float u = 2.0f * t;
+                return (u * u * ((c2 + 1.0f) * u - c2)) * 0.5f;
+            }
+            const float u = 2.0f * t - 2.0f;
+            return (u * u * ((c2 + 1.0f) * u + c2) + 2.0f) * 0.5f;
+        }
+        case EaseType::ElasticOut: {
+            if (t <= 0.0f) return 0.0f;
+            if (t >= 1.0f) return 1.0f;
+            constexpr float c4 = (2.0f * PI) / 3.0f;
+            return std::pow(2.0f, -10.0f * t) * std::sin((t * 10.0f - 0.75f) * c4) + 1.0f;
+        }
+        case EaseType::BounceOut: {
+            constexpr float n1 = 7.5625f;
+            constexpr float d1 = 2.75f;
+            if (t < 1.0f / d1) {
+                return n1 * t * t;
+            } else if (t < 2.0f / d1) {
+                const float u = t - 1.5f / d1;
+                return n1 * u * u + 0.75f;
+            } else if (t < 2.5f / d1) {
+                const float u = t - 2.25f / d1;
+                return n1 * u * u + 0.9375f;
+            } else {
+                const float u = t - 2.625f / d1;
+                return n1 * u * u + 0.984375f;
+            }
+        }
     }
     return t;
 }
@@ -70,6 +110,7 @@ inline float u32_to_f32_bits(uint32_t u) noexcept {
 struct CallFrame {
     uint32_t return_ip;
     uint32_t local_base;
+    uint32_t local_count;
 };
 
 struct PathBuilder {
@@ -124,7 +165,7 @@ struct PathBuilder {
 };
 
 void emit_string_glyphs(const FontAtlas& font,
-                        const std::string& text,
+                        std::string_view text,
                         float x, float y, float size,
                         float align, uint32_t color, uint32_t flags,
                         const float xform[6],
@@ -169,6 +210,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                      const ShotDef& shot,
                      float global_time,
                      uint32_t frame_index,
+                     FrameArena& arena,
                      DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds,
                      PathSeg* segs, uint32_t& seg_count, uint32_t max_segs,
                      LayerSlice* layers, uint32_t& layer_count, uint32_t max_layers,
@@ -194,6 +236,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
     float     locals[VirtualMachine::MAX_LOCALS] = {};
     uint32_t  local_base = 0;
+    uint32_t  cur_local_count = shot.local_count;
 
     CallFrame call_stack[VirtualMachine::MAX_CALL_DEPTH];
     uint32_t  csp = 0;
@@ -328,27 +371,30 @@ bool eval_shot_slice(const CompiledProgram& prog,
                     return false;
                 }
                 const auto& rig = prog.rigs[rig_idx];
-                uint32_t next_base = local_base + 32;
-                if (next_base + rig.local_count >= VirtualMachine::MAX_LOCALS) {
+                uint32_t next_base = local_base + std::max<uint32_t>(cur_local_count, 1u);
+                if (next_base + rig.local_count > VirtualMachine::MAX_LOCALS) {
                     out_error = "VM local variable overflow";
                     return false;
                 }
+                std::memset(&locals[next_base], 0, size_t(rig.local_count) * sizeof(float));
                 for (int i = int(arg_count) - 1; i >= 0; --i) {
                     locals[next_base + i] = pop();
                 }
                 xform_stack[xsp + 1] = xform_stack[xsp];
                 ++xsp;
 
-                call_stack[csp++] = {ip, local_base};
-                local_base = next_base;
+                call_stack[csp++] = {ip, local_base, cur_local_count};
+                local_base      = next_base;
+                cur_local_count = rig.local_count;
                 ip = rig.code_offset;
                 break;
             }
             case OpCode::RET_RIG: {
                 if (csp == 0) { out_error = "Unbalanced RET_RIG"; return false; }
                 --xsp;
-                auto frame = call_stack[--csp];
-                local_base = frame.local_base;
+                auto frame      = call_stack[--csp];
+                local_base      = frame.local_base;
+                cur_local_count = frame.local_count;
                 ip = frame.return_ip;
                 break;
             }
@@ -588,6 +634,87 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 break;
             }
 
+            case OpCode::DRAW_TEXT_FMT: {
+                uint16_t tmpl_idx = read_u16();
+                uint8_t  flags    = read_u8();
+                const TextTemplate& tmpl = prog.text_templates[tmpl_idx];
+
+                float    align = pop();
+                uint32_t color = f32_to_u32_bits(pop());
+                float    size  = pop();
+
+                float expr_vals[32]{};
+                const uint32_t k = std::min<uint32_t>(tmpl.expr_count, 32u);
+                for (int i = int(k) - 1; i >= 0; --i) {
+                    expr_vals[i] = pop();
+                }
+
+                float y = pop();
+                float x = pop();
+                if (!ensure_layer()) return false;
+
+                constexpr size_t MAX_FMT_BYTES = 512;
+                char* buf = arena.alloc<char>(MAX_FMT_BYTES);
+                if (!buf) {
+                    out_error = "FrameArena capacity exceeded";
+                    return false;
+                }
+
+                size_t   pos   = 0;
+                uint32_t arg_i = 0;
+                for (const TextSegment& seg : tmpl.segments) {
+                    if (pos >= MAX_FMT_BYTES - 1) break;
+                    const size_t avail = MAX_FMT_BYTES - pos;
+                    if (!seg.is_expr) {
+                        const std::string& lit = prog.str_pool[seg.str_idx];
+                        const size_t copy_len = std::min(lit.size(), avail - 1);
+                        std::memcpy(buf + pos, lit.data(), copy_len);
+                        pos += copy_len;
+                    } else {
+                        float v = (arg_i < k) ? expr_vals[arg_i++] : 0.0f;
+                        if (std::fabs(v) < 1e-6f) v = 0.0f;
+                        char tmp[64];
+                        int n = 0;
+                        if (seg.fmt_kind == 2) {
+                            long long iv = static_cast<long long>(std::llround(double(v)));
+                            if (seg.width > 0) {
+                                const char* fmt = seg.zero_pad ? "%0*lld" : "%*lld";
+                                n = std::snprintf(tmp, sizeof(tmp), fmt, int(seg.width), iv);
+                            } else {
+                                n = std::snprintf(tmp, sizeof(tmp), "%lld", iv);
+                            }
+                        } else if (seg.fmt_kind == 1) {
+                            if (seg.width > 0) {
+                                const char* fmt = seg.zero_pad ? "%0*.*f" : "%*.*f";
+                                n = std::snprintf(tmp, sizeof(tmp), fmt,
+                                                  int(seg.width), int(seg.precision), double(v));
+                            } else {
+                                n = std::snprintf(tmp, sizeof(tmp), "%.*f",
+                                                  int(seg.precision), double(v));
+                            }
+                        } else {
+                            if (seg.width > 0) {
+                                const char* fmt = seg.zero_pad ? "%0*.6g" : "%*.6g";
+                                n = std::snprintf(tmp, sizeof(tmp), fmt, int(seg.width), double(v));
+                            } else {
+                                n = std::snprintf(tmp, sizeof(tmp), "%.6g", double(v));
+                            }
+                        }
+                        if (n > 0) {
+                            const size_t copy_len = std::min(static_cast<size_t>(n), avail - 1);
+                            std::memcpy(buf + pos, tmp, copy_len);
+                            pos += copy_len;
+                        }
+                    }
+                }
+                buf[pos] = '\0';
+
+                emit_string_glyphs(font, std::string_view(buf, pos), x, y, size, align,
+                                   color, flags, xform_stack[xsp].m,
+                                   cmds, cmd_count, max_cmds);
+                break;
+            }
+
             case OpCode::DRAW_BLIT: {
                 uint8_t  flags    = read_u8();
                 uint32_t tint     = f32_to_u32_bits(pop());
@@ -814,6 +941,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     const float    shot_a_end = shot_a.start_sec + shot_a.duration_sec;
 
     if (!eval_shot_slice(prog, font, shot_a, out_packet.time_sec, out_packet.frame_index,
+                         arena,
                          cmds, cmd_count, MAX_CMDS,
                          segs, seg_count, MAX_SEGS,
                          layers, layer_count, MAX_LAYERS,
@@ -837,6 +965,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
 
             float shot_b_eval_time = shot_b.start_sec + (out_packet.time_sec - trans_start);
             if (!eval_shot_slice(prog, font, shot_b, shot_b_eval_time, out_packet.frame_index,
+                                 arena,
                                  cmds, cmd_count, MAX_CMDS,
                                  segs, seg_count, MAX_SEGS,
                                  layers, layer_count, MAX_LAYERS,
