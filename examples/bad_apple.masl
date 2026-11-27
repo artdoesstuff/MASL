@@ -1,4 +1,3 @@
-// 1:1 MASL recreation of bad_apple_mv.py (GPU-accelerated with static layer caching)
 // Everything scales cleanly from a 640x480 reference frame via U = height / 480.0.
 // Uncomment the line below if your audio file is placed alongside the script:
 // audio "bad_apple_orchestral_cinematic_remix.mp3"

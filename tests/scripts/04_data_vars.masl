@@ -1,8 +1,8 @@
 canvas 320x180 @ 10fps
 
 var title = "Q1"
-let csv_vals = load_csv("tests/data/metrics.csv", col: "value")
-let json_vals = load_json("tests/data/series.json", key: "values")
+let csv_vals = load_csv("../data/metrics.csv", col: "value")
+let json_vals = load_json("../data/series.json", key: "values")
 
 shot "data_vars" (0.5s) {
   layer chart {

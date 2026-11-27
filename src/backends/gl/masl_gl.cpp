@@ -32,6 +32,8 @@
   #define GL_RED 0x1903
   #define GL_FRAGMENT_SHADER 0x8B30
   #define GL_VERTEX_SHADER 0x8B31
+  #define GL_COMPILE_STATUS 0x8B81
+  #define GL_LINK_STATUS 0x8B82
   #define GL_FRAMEBUFFER 0x8D40
   #define GL_READ_FRAMEBUFFER 0x8CA8
   #define GL_DRAW_FRAMEBUFFER 0x8CA9
@@ -56,10 +58,14 @@
     X(GLuint, glCreateShader, (GLenum type)) \
     X(void, glShaderSource, (GLuint shader, GLsizei count, const GLchar* const* str, const GLint* len)) \
     X(void, glCompileShader, (GLuint shader)) \
+    X(void, glGetShaderiv, (GLuint shader, GLenum pname, GLint* params)) \
+    X(void, glGetShaderInfoLog, (GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* infoLog)) \
     X(void, glDeleteShader, (GLuint shader)) \
     X(GLuint, glCreateProgram, (void)) \
     X(void, glAttachShader, (GLuint program, GLuint shader)) \
     X(void, glLinkProgram, (GLuint program)) \
+    X(void, glGetProgramiv, (GLuint program, GLenum pname, GLint* params)) \
+    X(void, glGetProgramInfoLog, (GLuint program, GLsizei bufSize, GLsizei* length, GLchar* infoLog)) \
     X(void, glUseProgram, (GLuint program)) \
     X(void, glDeleteProgram, (GLuint program)) \
     X(GLint, glGetUniformLocation, (GLuint program, const GLchar* name)) \
@@ -359,9 +365,9 @@ int wind_line(vec2 a, vec2 b, vec2 p) {
     return 0;
 }
 
-vec2 unpack_trim(uint packed) {
-    return vec2(float(packed & 0xFFFFu) / 65535.0,
-                float((packed >> 16u) & 0xFFFFu) / 65535.0);
+vec2 unpack_trim(uint packedVal) {
+    return vec2(float(packedVal & 0xFFFFu) / 65535.0,
+                float((packedVal >> 16u) & 0xFFFFu) / 65535.0);
 }
 
 float eval_dash(float sAlong, float dashPackedF, float dStroke) {
@@ -950,6 +956,14 @@ uint32_t compile_program(const char* vs_src, const char* fs_src) {
         uint32_t s = glCreateShader(type);
         glShaderSource(s, 1, &src, nullptr);
         glCompileShader(s);
+        GLint ok = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[2048] = {};
+            glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+            std::fprintf(stderr, "[MASL GL] %s shader compile error:\n%s\n",
+                         type == GL_VERTEX_SHADER ? "Vertex" : "Fragment", log);
+        }
         return s;
     };
     uint32_t vs = compile(GL_VERTEX_SHADER, vs_src);
@@ -958,6 +972,13 @@ uint32_t compile_program(const char* vs_src, const char* fs_src) {
     glAttachShader(p, vs);
     glAttachShader(p, fs);
     glLinkProgram(p);
+    GLint linked = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[2048] = {};
+        glGetProgramInfoLog(p, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "[MASL GL] Program link error:\n%s\n", log);
+    }
     glDeleteShader(vs);
     glDeleteShader(fs);
     return p;
