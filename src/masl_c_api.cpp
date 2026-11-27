@@ -75,6 +75,16 @@ const char* masl_get_import_path(const masl_engine_t* engine, uint32_t index) {
     return engine->program.imported_files[index].c_str();
 }
 
+const char* masl_get_audio_path(const masl_engine_t* engine) {
+    if (!engine) return "";
+    return engine->program.audio.file_path.c_str();
+}
+
+float masl_get_audio_offset(const masl_engine_t* engine) {
+    if (!engine) return 0.0f;
+    return engine->program.audio.offset_sec;
+}
+
 const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {
     if (!engine) return nullptr;
     engine->last_error.clear();

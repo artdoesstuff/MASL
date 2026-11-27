@@ -36,6 +36,10 @@ masl_info_t    masl_get_info(const masl_engine_t* engine);
 uint32_t       masl_get_import_count(const masl_engine_t* engine);
 const char*    masl_get_import_path(const masl_engine_t* engine, uint32_t index);
 
+// Declared audio track metadata (empty string if none)
+const char*    masl_get_audio_path(const masl_engine_t* engine);
+float          masl_get_audio_offset(const masl_engine_t* engine);
+
 // Evaluates bytecode at `time_sec` (zero heap allocations).
 const void*    masl_eval_frame(masl_engine_t* engine, float time_sec);
 const char*    masl_get_active_caption(const masl_engine_t* engine);

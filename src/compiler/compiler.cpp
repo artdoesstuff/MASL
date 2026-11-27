@@ -1,4 +1,5 @@
 #include "compiler.hpp"
+#include "../audio/masl_audio.hpp"
 #include "../ir/masl_ir.hpp"
 #include <algorithm>
 #include <cctype>
@@ -23,7 +24,7 @@ enum class TokKind {
     Arrow, DotDot,
     Plus, Minus, Star, Slash, Percent,
     Eq, EqEq, BangEq, Lt, Le, Gt, Ge,
-    KwCanvas, KwPalette, KwAssets, KwImport, KwRig, KwShot, KwTransition, KwCamera,
+    KwCanvas, KwPalette, KwAssets, KwImport, KwAudio, KwRig, KwShot, KwTransition, KwCamera,
     KwLayer, KwPost, KwCaption, KwPath, KwKeyframes,
     KwLet, KwIf, KwElse, KwWhile, KwFor, KwIn,
     KwOver, KwEase
@@ -187,6 +188,7 @@ private:
         if (id == "palette")    return TokKind::KwPalette;
         if (id == "assets")     return TokKind::KwAssets;
         if (id == "import")     return TokKind::KwImport;
+        if (id == "audio")      return TokKind::KwAudio;
         if (id == "rig")        return TokKind::KwRig;
         if (id == "shot")       return TokKind::KwShot;
         if (id == "transition") return TokKind::KwTransition;
@@ -214,6 +216,12 @@ std::string_view trim_view(std::string_view sv) {
     return sv;
 }
 
+bool is_builtin_var(std::string_view name) {
+    return name == "time" || name == "global_time" || name == "duration" ||
+           name == "frame" || name == "width" || name == "height" ||
+           name == "audio_level" || name == "bass";
+}
+
 class Compiler {
 public:
     Compiler(std::vector<Token> tokens,
@@ -238,6 +246,18 @@ public:
     void parse_program() {
         float timeline_cursor = 0.0f;
         parse_top_level(timeline_cursor);
+
+        if (!prog_.audio.file_path.empty()) {
+            std::string audio_err;
+            if (!analyze_audio_file(prog_.audio.file_path,
+                                    prog_.audio.offset_sec,
+                                    prog_.fps,
+                                    prog_.total_duration(),
+                                    prog_.audio,
+                                    audio_err)) {
+                throw std::runtime_error(audio_err);
+            }
+        }
     }
 
 private:
@@ -249,7 +269,7 @@ private:
     fs::path current_file_;
     std::vector<std::string> active_imports_;
     std::unordered_set<std::string> imported_once_;
-    std::vector<std::string> imported_sources_; // Keeps imported string_views alive for Compilation
+    std::vector<std::string> imported_sources_;
 
     std::unordered_map<std::string, uint32_t> palette_;
     std::unordered_map<std::string, uint32_t> assets_;
@@ -262,9 +282,10 @@ private:
             else if (match(TokKind::KwPalette)) parse_palette();
             else if (match(TokKind::KwAssets))  parse_assets();
             else if (match(TokKind::KwImport))  parse_import(timeline_cursor);
+            else if (match(TokKind::KwAudio))   parse_audio();
             else if (match(TokKind::KwRig))     parse_rig();
             else if (match(TokKind::KwShot))    parse_shot(timeline_cursor);
-            else error("Expected top-level declaration (canvas, palette, assets, import, rig, or shot)");
+            else error("Expected top-level declaration (canvas, palette, assets, import, audio, rig, or shot)");
         }
     }
 
@@ -358,9 +379,7 @@ private:
         std::string key = canonical.lexically_normal().string();
         for (const std::string& active : active_imports_) {
             if (active == key) {
-                error("Circular import detected: " + path_tok.text.data() ?
-                      ("Circular import detected: " + std::string(path_tok.text)) :
-                      "Circular import detected");
+                error("Circular import detected: " + std::string(path_tok.text));
             }
         }
 
@@ -416,6 +435,45 @@ private:
         active_imports_.pop_back();
     }
 
+    void parse_audio() {
+        const Token& path_tok = expect(TokKind::String, "Expected audio file path string after 'audio'");
+        fs::path rel_path(path_tok.text);
+        fs::path resolved = rel_path.is_absolute() ? rel_path : (current_dir_ / rel_path);
+
+        std::error_code ec;
+        fs::path canonical = fs::weakly_canonical(resolved, ec);
+        if (ec) canonical = resolved.lexically_normal();
+
+        prog_.audio = AudioTrackDef{};
+        prog_.audio.file_path  = canonical.string();
+        prog_.audio.offset_sec = 0.0f;
+
+        auto parse_opts = [&]() {
+            while (check(TokKind::Ident) &&
+                   idx_ + 1 < toks_.size() &&
+                   toks_[idx_ + 1].kind == TokKind::Colon) {
+                const Token& key = advance();
+                advance(); // :
+                if (key.text == "offset") {
+                    bool neg = match(TokKind::Minus);
+                    const Token& num = expect(TokKind::Number, "Expected numeric offset in seconds");
+                    prog_.audio.offset_sec = static_cast<float>(neg ? -num.num_val : num.num_val);
+                } else {
+                    error("Unknown audio option: " + std::string(key.text));
+                }
+                match(TokKind::Comma);
+            }
+        };
+
+        if (match(TokKind::LParen)) {
+            parse_opts();
+            expect(TokKind::RParen, "Expected ')' closing audio options");
+        } else {
+            match(TokKind::Comma);
+            parse_opts();
+        }
+    }
+
     void parse_canvas() {
         const Token& w_tok = expect(TokKind::Number, "Expected canvas width");
         prog_.width = static_cast<uint32_t>(w_tok.num_val);
@@ -452,9 +510,15 @@ private:
             std::string key(name.text);
             if (check(TokKind::String)) {
                 const Token& path_tok = advance();
+                fs::path rel_path(path_tok.text);
+                fs::path resolved = rel_path.is_absolute() ? rel_path : (current_dir_ / rel_path);
+                std::error_code ec;
+                fs::path canonical = fs::weakly_canonical(resolved, ec);
+                std::string final_path = ec ? resolved.lexically_normal().string() : canonical.string();
+
                 uint32_t slot = static_cast<uint32_t>(prog_.assets.size() + 1);
                 assets_[key] = slot;
-                prog_.assets.push_back({key, slot, std::string(path_tok.text)});
+                prog_.assets.push_back({key, slot, final_path});
             } else if (check(TokKind::Number)) {
                 const Token& slot_tok = advance();
                 uint32_t slot = static_cast<uint32_t>(slot_tok.num_val);
@@ -479,6 +543,9 @@ private:
         if (!check(TokKind::RParen)) {
             do {
                 const Token& p = expect(TokKind::Ident, "Expected parameter name");
+                if (is_builtin_var(p.text)) {
+                    error("Cannot shadow read-only built-in variable: " + std::string(p.text));
+                }
                 locals_[std::string(p.text)] = alloc_temp_local();
                 ++param_count;
             } while (match(TokKind::Comma));
@@ -577,6 +644,9 @@ private:
         else if (match(TokKind::KwPath))    parse_path_block();
         else if (match(TokKind::KwLet)) {
             const Token& var = expect(TokKind::Ident, "Expected variable name");
+            if (is_builtin_var(var.text)) {
+                error("Cannot assign read-only built-in variable: " + std::string(var.text));
+            }
             expect(TokKind::Eq, "Expected '=' in let binding");
             parse_expr();
             uint8_t slot = get_or_alloc_local(var.text);
@@ -880,6 +950,9 @@ private:
 
     void parse_for() {
         const Token& var = expect(TokKind::Ident, "Expected loop variable name after 'for'");
+        if (is_builtin_var(var.text)) {
+            error("Cannot use read-only built-in variable as loop variable: " + std::string(var.text));
+        }
         expect(TokKind::KwIn, "Expected 'in' after loop variable");
 
         parse_expr();
@@ -916,6 +989,9 @@ private:
     void parse_ident_statement() {
         const Token& id = advance();
         if (match(TokKind::Eq)) {
+            if (is_builtin_var(id.text)) {
+                error("Cannot assign read-only built-in variable: " + std::string(id.text));
+            }
             parse_expr();
             uint8_t slot = get_or_alloc_local(id.text);
             emit_op(OpCode::STORE_LOCAL);
@@ -1343,7 +1419,6 @@ private:
             tmpl_or_str_idx = compile_interpolated_template(str_tok.text, str_tok.line);
             is_formatted = (prog_.text_templates[tmpl_or_str_idx].expr_count > 0);
             if (!is_formatted) {
-                // Only escaped braces {{ / }} were used; flatten into a plain literal string
                 std::string flattened;
                 for (const TextSegment& s : prog_.text_templates[tmpl_or_str_idx].segments) {
                     flattened += prog_.str_pool[s.str_idx];
@@ -1665,6 +1740,8 @@ private:
             if (id.text == "frame")       { emit_op(OpCode::LOAD_FRAME); return; }
             if (id.text == "width")       { emit_f32(float(prog_.width)); return; }
             if (id.text == "height")      { emit_f32(float(prog_.height)); return; }
+            if (id.text == "audio_level") { emit_op(OpCode::LOAD_AUDIO_LEVEL); return; }
+            if (id.text == "bass")        { emit_op(OpCode::LOAD_AUDIO_BASS); return; }
 
             auto it = locals_.find(std::string(id.text));
             if (it != locals_.end()) {

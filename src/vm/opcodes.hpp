@@ -17,6 +17,8 @@ enum class OpCode : uint8_t {
     LOAD_FRAME,      // []             -> push float(frame_index)
     LOAD_SHOT_TIME,  // []             -> push time relative to active shot
     LOAD_SHOT_DUR,   // []             -> push active shot duration
+    LOAD_AUDIO_LEVEL,// []             -> push audio_level [0..1]
+    LOAD_AUDIO_BASS, // []             -> push bass [0..1]
 
     // Arithmetic & Math
     ADD, SUB, MUL, DIV, MOD,
@@ -121,6 +123,15 @@ struct AssetDef {
     std::string file_path;
 };
 
+struct AudioTrackDef {
+    std::string        file_path;
+    float              offset_sec   = 0.0f;
+    float              fps          = 60.0f;
+    float              duration_sec = 0.0f;
+    std::vector<float> level_env; // Per-frame RMS loudness [0..1]
+    std::vector<float> bass_env;  // Per-frame low-pass energy [0..1]
+};
+
 struct TextSegment {
     bool     is_expr   = false;
     uint16_t str_idx   = 0;
@@ -150,6 +161,7 @@ struct CompiledProgram {
     std::vector<RigDef>       rigs;
     std::vector<ShotDef>      shots;
     std::vector<std::string>  imported_files;
+    AudioTrackDef             audio;
 
     float total_duration() const noexcept {
         if (shots.empty()) return 0.0f;

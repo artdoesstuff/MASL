@@ -228,6 +228,13 @@ bool eval_shot_slice(const CompiledProgram& prog,
     const float shot_time = std::clamp(global_time - shot.start_sec, 0.0f, shot.duration_sec);
     const float shot_dur  = shot.duration_sec;
 
+    const float audio_level = (frame_index < prog.audio.level_env.size())
+                                  ? prog.audio.level_env[frame_index]
+                                  : 0.0f;
+    const float audio_bass  = (frame_index < prog.audio.bass_env.size())
+                                  ? prog.audio.bass_env[frame_index]
+                                  : 0.0f;
+
     bool        in_layer = false;
     PathBuilder pb{};
 
@@ -309,10 +316,12 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 locals[local_base + slot] = pop();
                 break;
             }
-            case OpCode::LOAD_TIME:      if (!push(global_time)) return false; break;
-            case OpCode::LOAD_FRAME:     if (!push(float(frame_index))) return false; break;
-            case OpCode::LOAD_SHOT_TIME: if (!push(shot_time)) return false; break;
-            case OpCode::LOAD_SHOT_DUR:  if (!push(shot_dur)) return false; break;
+            case OpCode::LOAD_TIME:        if (!push(global_time)) return false; break;
+            case OpCode::LOAD_FRAME:       if (!push(float(frame_index))) return false; break;
+            case OpCode::LOAD_SHOT_TIME:   if (!push(shot_time)) return false; break;
+            case OpCode::LOAD_SHOT_DUR:    if (!push(shot_dur)) return false; break;
+            case OpCode::LOAD_AUDIO_LEVEL: if (!push(audio_level)) return false; break;
+            case OpCode::LOAD_AUDIO_BASS:  if (!push(audio_bass)) return false; break;
 
             case OpCode::ADD: { float b = pop(), a = pop(); push(a + b); break; }
             case OpCode::SUB: { float b = pop(), a = pop(); push(a - b); break; }

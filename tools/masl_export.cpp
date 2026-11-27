@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -321,21 +322,39 @@ int main(int argc, char** argv) {
         std::error_code ec;
         fs::create_directories(opts.png_dir, ec);
     } else if (opts.mode == ExportMode::FfmpegMp4) {
-        char cmd[2048];
-        std::snprintf(
-            cmd, sizeof(cmd),
-            "\"%s\" -y -loglevel error -f rawvideo -pixel_format rgba "
-            "-video_size %ux%u -framerate %.6f -i - "
-            "-c:v libx264 -pix_fmt yuv420p -crf 18 \"%s\"",
-            opts.ffmpeg_bin.c_str(), out_w, out_h, out_fps,
-            opts.mp4_path.string().c_str());
+        const char* audio_path_c = masl_get_audio_path(engine);
+        const std::string audio_path = audio_path_c ? audio_path_c : "";
+        const float audio_seek = opts.start_sec + masl_get_audio_offset(engine);
+
+        std::ostringstream cmd_ss;
+        cmd_ss << "\"" << opts.ffmpeg_bin << "\" -y -loglevel error "
+               << "-f rawvideo -pixel_format rgba "
+               << "-video_size " << out_w << "x" << out_h << " "
+               << "-framerate " << out_fps << " -i - ";
+
+        if (!audio_path.empty()) {
+            if (audio_seek > 1e-4f) {
+                cmd_ss << "-ss " << audio_seek << " ";
+            } else if (audio_seek < -1e-4f) {
+                cmd_ss << "-itsoffset " << (-audio_seek) << " ";
+            }
+            cmd_ss << "-i \"" << audio_path << "\" ";
+        }
+
+        cmd_ss << "-c:v libx264 -pix_fmt yuv420p -crf 18 ";
+        if (!audio_path.empty()) {
+            cmd_ss << "-c:a aac -shortest ";
+        }
+        cmd_ss << "\"" << opts.mp4_path.string() << "\"";
+
+        const std::string cmd = cmd_ss.str();
 #if defined(_WIN32)
-        pipe_out = _popen(cmd, "wb");
+        pipe_out = _popen(cmd.c_str(), "wb");
 #else
-        pipe_out = popen(cmd, "w");
+        pipe_out = popen(cmd.c_str(), "w");
 #endif
         if (!pipe_out) {
-            std::fprintf(stderr, "[masl_export] Failed to launch FFmpeg: %s\n", cmd);
+            std::fprintf(stderr, "[masl_export] Failed to launch FFmpeg: %s\n", cmd.c_str());
             masl_gl_destroy(gl);
             glfwDestroyWindow(hidden_win);
             glfwTerminate();

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(melovio VERSION 0.2.0 LANGUAGES CXX)
+project(melovio VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,8 +16,21 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(stb)
 
+set(MINIAUDIO_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(MINIAUDIO_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+set(MINIAUDIO_BUILD_TOOLS    OFF CACHE BOOL "" FORCE)
+set(MINIAUDIO_NO_EXTRA_NODES ON  CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    miniaudio
+    GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(miniaudio)
+
 add_library(melovio STATIC
     src/masl_c_api.cpp
+    src/audio/masl_audio.cpp
     src/compiler/compiler.cpp
     src/font/masl_font.cpp
     src/vm/vm.cpp
@@ -32,7 +45,7 @@ target_include_directories(melovio
         ${stb_SOURCE_DIR}
 )
 
-target_link_libraries(melovio PUBLIC OpenGL::GL)
+target_link_libraries(melovio PUBLIC OpenGL::GL miniaudio)
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(melovio PUBLIC dl pthread)

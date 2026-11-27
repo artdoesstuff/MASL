@@ -1,6 +1,8 @@
 #include "masl.h"
+#include "miniaudio.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -9,6 +11,100 @@
 #include <vector>
 
 namespace fs = std::filesystem;
+
+struct PlayerAudio {
+    ma_engine engine{};
+    bool      engine_ok    = false;
+    ma_sound  sound{};
+    bool      sound_loaded = false;
+    uint32_t  sample_rate  = 44100;
+    float     length_sec   = 0.0f;
+    float     offset_sec   = 0.0f;
+
+    bool init() {
+        ma_result r = ma_engine_init(nullptr, &engine);
+        engine_ok = (r == MA_SUCCESS);
+        if (!engine_ok) {
+            std::fprintf(stderr, "[MASL] Audio device unavailable (err %d); continuing muted\n", int(r));
+        }
+        return engine_ok;
+    }
+
+    void unload() {
+        if (sound_loaded) {
+            ma_sound_stop(&sound);
+            ma_sound_uninit(&sound);
+            sound_loaded = false;
+        }
+        length_sec = 0.0f;
+    }
+
+    void load_from_engine(const masl_engine_t* masl_eng, double current_playhead) {
+        if (!engine_ok) return;
+        const char* p = masl_get_audio_path(masl_eng);
+        offset_sec = masl_get_audio_offset(masl_eng);
+        std::string audio_path = p ? p : "";
+
+        unload();
+        if (audio_path.empty()) return;
+
+        ma_result r = ma_sound_init_from_file(
+            &engine, audio_path.c_str(),
+            MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,
+            nullptr, nullptr, &sound);
+        if (r != MA_SUCCESS) {
+            std::fprintf(stderr, "[MASL] Failed to load audio '%s' (err %d)\n",
+                         audio_path.c_str(), int(r));
+            return;
+        }
+        sound_loaded = true;
+
+        ma_format fmt = ma_format_unknown;
+        ma_uint32 ch  = 0, sr = 44100;
+        if (ma_sound_get_data_format(&sound, &fmt, &ch, &sr, nullptr, 0) == MA_SUCCESS && sr > 0) {
+            sample_rate = sr;
+        }
+        ma_sound_get_length_in_seconds(&sound, &length_sec);
+
+        const double target = current_playhead + double(offset_sec);
+        if (target >= 0.0 && (length_sec <= 0.0f || target < double(length_sec))) {
+            ma_sound_seek_to_pcm_frame(&sound, static_cast<ma_uint64>(target * double(sample_rate)));
+        }
+    }
+
+    void sync(double playhead, bool paused) {
+        if (!engine_ok || !sound_loaded) return;
+
+        const double target   = playhead + double(offset_sec);
+        const bool   in_range = (target >= 0.0) && (length_sec <= 0.0f || target < double(length_sec));
+
+        if (paused || !in_range) {
+            if (ma_sound_is_playing(&sound)) {
+                ma_sound_stop(&sound);
+            }
+            ma_sound_set_volume(&sound, 0.0f);
+            return;
+        }
+
+        ma_sound_set_volume(&sound, 1.0f);
+        float cur_sec = 0.0f;
+        ma_sound_get_cursor_in_seconds(&sound, &cur_sec);
+        if (std::fabs(double(cur_sec) - target) > 0.065) {
+            ma_sound_seek_to_pcm_frame(&sound, static_cast<ma_uint64>(target * double(sample_rate)));
+        }
+        if (!ma_sound_is_playing(&sound)) {
+            ma_sound_start(&sound);
+        }
+    }
+
+    void destroy() {
+        unload();
+        if (engine_ok) {
+            ma_engine_uninit(&engine);
+            engine_ok = false;
+        }
+    }
+};
 
 static std::string read_text_file(const fs::path& path) {
     std::ifstream f(path);
@@ -19,6 +115,8 @@ static std::string read_text_file(const fs::path& path) {
 
 static bool reload_script(masl_engine_t* engine,
                           masl_gl_renderer_t* gl,
+                          PlayerAudio* audio,
+                          double playhead,
                           const fs::path& script_path) {
     std::string src = read_text_file(script_path);
     std::string path_str = script_path.string();
@@ -28,6 +126,9 @@ static bool reload_script(masl_engine_t* engine,
     }
     if (gl != nullptr) {
         masl_gl_sync_assets(gl, engine);
+    }
+    if (audio != nullptr) {
+        audio->load_from_engine(engine, playhead);
     }
     masl_info_t info = masl_get_info(engine);
     std::printf("[MASL] Loaded %s (%ux%u @ %.0ffps, %.2fs, %u shots)\n",
@@ -79,12 +180,16 @@ int main(int argc, char** argv) {
     fs::path script_path = (argc > 1) ? argv[1] : "examples/showcase.masl";
 
     masl_engine_t* engine = masl_create(4 * 1024 * 1024);
-    if (!reload_script(engine, nullptr, script_path)) {
+    if (!reload_script(engine, nullptr, nullptr, 0.0, script_path)) {
+        masl_destroy(engine);
         return 1;
     }
     masl_info_t info = masl_get_info(engine);
 
-    if (!glfwInit()) return 1;
+    if (!glfwInit()) {
+        masl_destroy(engine);
+        return 1;
+    }
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
@@ -95,6 +200,7 @@ int main(int argc, char** argv) {
     GLFWwindow* win = glfwCreateWindow(int(info.width), int(info.height), "Melovio Player", nullptr, nullptr);
     if (!win) {
         glfwTerminate();
+        masl_destroy(engine);
         return 1;
     }
     glfwMakeContextCurrent(win);
@@ -108,6 +214,10 @@ int main(int argc, char** argv) {
     masl_gl_renderer_t* gl = masl_gl_create(info.width, info.height);
     upload_default_slot1_badge(gl);
     masl_gl_sync_assets(gl, engine);
+
+    PlayerAudio audio{};
+    audio.init();
+    audio.load_from_engine(engine, state.playhead);
 
     std::error_code ec;
     auto last_write = fs::last_write_time(script_path, ec);
@@ -123,7 +233,7 @@ int main(int argc, char** argv) {
         auto cur_write = fs::last_write_time(script_path, ec);
         if (!ec && cur_write != last_write) {
             last_write = cur_write;
-            if (reload_script(engine, gl, script_path)) {
+            if (reload_script(engine, gl, &audio, state.playhead, script_path)) {
                 info = masl_get_info(engine);
                 state.duration = info.total_duration_sec;
                 masl_gl_resize(gl, info.width, info.height);
@@ -137,6 +247,8 @@ int main(int argc, char** argv) {
             }
         }
 
+        audio.sync(state.playhead, state.paused);
+
         const void* packet = masl_eval_frame(engine, static_cast<float>(state.playhead));
         if (packet) {
             masl_gl_render(gl, packet);
@@ -148,6 +260,7 @@ int main(int argc, char** argv) {
         glfwSwapBuffers(win);
     }
 
+    audio.destroy();
     masl_gl_destroy(gl);
     masl_destroy(engine);
     glfwTerminate();
