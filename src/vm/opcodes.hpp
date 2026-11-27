@@ -22,7 +22,8 @@ enum class OpCode : uint8_t {
 
     // Arithmetic & Math
     ADD, SUB, MUL, DIV, MOD,
-    NEG, ABS, SIN, COS, MIN, MAX, CLAMP, FLOOR, SMOOTHSTEP,
+    NEG, ABS, SIN, COS, SQRT, POW, EXP, MIN, MAX, CLAMP, FLOOR, SMOOTHSTEP, HASH2,
+    PACK_RGBA, SCALE_ALPHA, MIX_COLOR,
 
     // Comparisons
     CMP_LT, CMP_LE, CMP_GT, CMP_GE, CMP_EQ, CMP_NE,

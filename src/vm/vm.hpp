@@ -12,10 +12,10 @@ namespace masl {
 class VirtualMachine {
 public:
     static constexpr uint32_t MAX_STACK        = 256;
-    static constexpr uint32_t MAX_LOCALS       = 256;
+    static constexpr uint32_t MAX_LOCALS       = 512;
     static constexpr uint32_t MAX_CALL_DEPTH   = 32;
     static constexpr uint32_t MAX_XFORM_DEPTH  = 32;
-    static constexpr uint32_t MAX_INSTRUCTIONS = 200000;
+    static constexpr uint32_t MAX_INSTRUCTIONS = 1000000;
     static constexpr uint32_t MAX_CMDS         = 16384;
     static constexpr uint32_t MAX_SEGS         = 16384;
 

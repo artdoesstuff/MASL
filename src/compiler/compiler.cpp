@@ -26,7 +26,7 @@ enum class TokKind {
     Eq, EqEq, BangEq, Lt, Le, Gt, Ge,
     KwCanvas, KwPalette, KwAssets, KwImport, KwAudio, KwRig, KwShot, KwTransition, KwCamera,
     KwLayer, KwPost, KwCaption, KwPath, KwKeyframes,
-    KwLet, KwIf, KwElse, KwWhile, KwFor, KwIn,
+    KwLet, KwIf, KwElse, KwWhile, KwFor, KwIn, KwGroup,
     KwOver, KwEase
 };
 
@@ -204,6 +204,7 @@ private:
         if (id == "while")      return TokKind::KwWhile;
         if (id == "for")        return TokKind::KwFor;
         if (id == "in")         return TokKind::KwIn;
+        if (id == "group")      return TokKind::KwGroup;
         if (id == "over")       return TokKind::KwOver;
         if (id == "ease")       return TokKind::KwEase;
         return TokKind::Ident;
@@ -219,7 +220,7 @@ std::string_view trim_view(std::string_view sv) {
 bool is_builtin_var(std::string_view name) {
     return name == "time" || name == "global_time" || name == "duration" ||
            name == "frame" || name == "width" || name == "height" ||
-           name == "audio_level" || name == "bass";
+           name == "audio_level" || name == "bass" || name == "pi";
 }
 
 class Compiler {
@@ -553,10 +554,13 @@ private:
         expect(TokKind::RParen, "Expected ')' after rig parameters");
 
         uint32_t entry = static_cast<uint32_t>(prog_.code.size());
+        size_t rig_slot = prog_.rigs.size();
+        prog_.rigs.push_back({std::string(name.text), entry, param_count, param_count});
+
         parse_block();
         emit_op(OpCode::RET_RIG);
 
-        prog_.rigs.push_back({std::string(name.text), entry, param_count, next_local_});
+        prog_.rigs[rig_slot].local_count = next_local_;
     }
 
     void parse_shot(float& timeline_cursor) {
@@ -655,6 +659,11 @@ private:
         } else if (match(TokKind::KwIf))    parse_if();
         else if (match(TokKind::KwWhile))   parse_while();
         else if (match(TokKind::KwFor))     parse_for();
+        else if (match(TokKind::KwGroup)) {
+            emit_op(OpCode::PUSH_XFORM);
+            parse_block();
+            emit_op(OpCode::POP_XFORM);
+        }
         else if (check(TokKind::Ident))     parse_ident_statement();
         else error("Unexpected token in block");
     }
@@ -781,13 +790,15 @@ private:
         uint8_t fill_slot   = alloc_temp_local();
         uint8_t stroke_slot = alloc_temp_local();
         uint8_t sw_slot     = alloc_temp_local();
+        uint8_t fth_slot    = alloc_temp_local();
         emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
         emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
         emit_f32(2.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
 
         if (match(TokKind::LParen)) {
             while (!check(TokKind::RParen) && !check(TokKind::End)) {
-                const Token& key = expect(TokKind::Ident, "Expected path style key (fill, stroke, width)");
+                const Token& key = expect(TokKind::Ident, "Expected path style key (fill, stroke, width, feather)");
                 expect(TokKind::Colon, "Expected ':'");
                 if (key.text == "fill") {
                     flags |= PRIM_HAS_FILL;
@@ -800,6 +811,9 @@ private:
                 } else if (key.text == "width" || key.text == "stroke_width") {
                     parse_expr();
                     emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+                } else if (key.text == "feather") {
+                    parse_expr();
+                    emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
                 } else {
                     error("Unknown path style option");
                 }
@@ -849,6 +863,7 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fill_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(stroke_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sw_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
         emit_op(OpCode::END_PATH);
         emit_u8(flags);
     }
@@ -866,6 +881,9 @@ private:
             else if (fn.text == "chromatic_shift") op_type = PostOpType::ChromaticShift;
             else if (fn.text == "blur")            op_type = PostOpType::BoxBlur;
             else if (fn.text == "letterbox")       op_type = PostOpType::Letterbox;
+            else if (fn.text == "bloom")           op_type = PostOpType::Bloom;
+            else if (fn.text == "vignette")        op_type = PostOpType::Vignette;
+            else if (fn.text == "contrast")        op_type = PostOpType::Contrast;
             else error("Unknown post-processing op");
 
             uint8_t col_slot = alloc_temp_local();
@@ -1027,6 +1045,8 @@ private:
             emit_op(OpCode::SCALE);
         } else if (id.text == "rect") {
             parse_rect_like(false);
+        } else if (id.text == "gradient_rect") {
+            parse_gradient_rect();
         } else if (id.text == "rounded_rect") {
             parse_rect_like(true);
         } else if (id.text == "circle") {
@@ -1079,12 +1099,14 @@ private:
         uint8_t fill_slot   = alloc_temp_local();
         uint8_t stroke_slot = alloc_temp_local();
         uint8_t sw_slot     = alloc_temp_local();
+        uint8_t fth_slot    = alloc_temp_local();
         emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
         emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
         emit_f32(2.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
 
         while (!check(TokKind::RParen) && !check(TokKind::End)) {
-            const Token& key = expect(TokKind::Ident, "Expected style key (fill, stroke, width)");
+            const Token& key = expect(TokKind::Ident, "Expected style key (fill, stroke, width, feather)");
             expect(TokKind::Colon, "Expected ':'");
             if (key.text == "fill") {
                 flags |= PRIM_HAS_FILL;
@@ -1097,6 +1119,9 @@ private:
             } else if (key.text == "width" || key.text == "stroke_width") {
                 parse_expr();
                 emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+            } else if (key.text == "feather") {
+                parse_expr();
+                emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
             } else {
                 error("Unknown polygon style key");
             }
@@ -1107,6 +1132,7 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fill_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(stroke_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sw_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
         emit_op(OpCode::END_PATH);
         emit_u8(flags);
     }
@@ -1134,12 +1160,14 @@ private:
         uint8_t fill_slot   = alloc_temp_local();
         uint8_t stroke_slot = alloc_temp_local();
         uint8_t sw_slot     = alloc_temp_local();
+        uint8_t fth_slot    = alloc_temp_local();
         emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
         emit_u32(pack_rgba(255, 255, 255, 255)); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
         emit_f32(3.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
 
         while (match(TokKind::Comma)) {
-            const Token& key = expect(TokKind::Ident, "Expected 'width' or 'color'");
+            const Token& key = expect(TokKind::Ident, "Expected 'width', 'color', or 'feather'");
             expect(TokKind::Colon, "Expected ':'");
             if (key.text == "width") {
                 parse_expr();
@@ -1151,6 +1179,9 @@ private:
                 flags |= PRIM_HAS_FILL;
                 parse_color_expr();
                 emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
+            } else if (key.text == "feather") {
+                parse_expr();
+                emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
             }
         }
         expect(TokKind::RParen, "Expected ')' closing bezier()");
@@ -1158,6 +1189,7 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fill_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(stroke_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sw_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
         emit_op(OpCode::END_PATH);
         emit_u8(flags);
     }
@@ -1470,9 +1502,9 @@ private:
         emit_u8(flags);
     }
 
-    void parse_shape_style(uint8_t& flags, uint8_t fill_slot, uint8_t stroke_slot, uint8_t sw_slot) {
+    void parse_shape_style(uint8_t& flags, uint8_t fill_slot, uint8_t stroke_slot, uint8_t sw_slot, uint8_t fth_slot) {
         while (match(TokKind::Comma)) {
-            const Token& key = expect(TokKind::Ident, "Expected style key (fill, stroke, width)");
+            const Token& key = expect(TokKind::Ident, "Expected style key (fill, stroke, width, feather)");
             expect(TokKind::Colon, "Expected ':'");
             if (key.text == "fill") {
                 flags |= PRIM_HAS_FILL;
@@ -1485,10 +1517,52 @@ private:
             } else if (key.text == "width" || key.text == "stroke_width") {
                 parse_expr();
                 emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+            } else if (key.text == "feather") {
+                parse_expr();
+                emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
             } else {
                 error("Unknown shape style attribute");
             }
         }
+    }
+
+    void parse_gradient_rect() {
+        parse_expr(); expect(TokKind::Comma, "Expected ','");
+        parse_expr(); expect(TokKind::Comma, "Expected ','");
+        parse_expr(); expect(TokKind::Comma, "Expected ','");
+        parse_expr();
+
+        uint8_t top_slot = alloc_temp_local();
+        uint8_t bot_slot = alloc_temp_local();
+        uint8_t fth_slot = alloc_temp_local();
+        emit_u32(pack_rgba(0, 0, 0, 255)); emit_op(OpCode::STORE_LOCAL); emit_u8(top_slot);
+        emit_u32(pack_rgba(0, 0, 0, 255)); emit_op(OpCode::STORE_LOCAL); emit_u8(bot_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+
+        while (match(TokKind::Comma)) {
+            const Token& key = expect(TokKind::Ident, "Expected 'top', 'bottom', or 'feather'");
+            expect(TokKind::Colon, "Expected ':'");
+            if (key.text == "top") {
+                parse_color_expr();
+                emit_op(OpCode::STORE_LOCAL); emit_u8(top_slot);
+            } else if (key.text == "bottom") {
+                parse_color_expr();
+                emit_op(OpCode::STORE_LOCAL); emit_u8(bot_slot);
+            } else if (key.text == "feather") {
+                parse_expr();
+                emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
+            } else {
+                error("Unknown gradient_rect option");
+            }
+        }
+        expect(TokKind::RParen, "Expected ')' closing gradient_rect()");
+
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(top_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(bot_slot);
+        emit_f32(0.0f);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
+        emit_op(OpCode::DRAW_RECT);
+        emit_u8(PRIM_HAS_FILL | PRIM_GRADIENT_V);
     }
 
     void parse_rect_like(bool rounded) {
@@ -1513,17 +1587,20 @@ private:
         uint8_t fill_slot   = alloc_temp_local();
         uint8_t stroke_slot = alloc_temp_local();
         uint8_t sw_slot     = alloc_temp_local();
+        uint8_t fth_slot    = alloc_temp_local();
         emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
         emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
         emit_f32(2.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
 
-        parse_shape_style(flags, fill_slot, stroke_slot, sw_slot);
+        parse_shape_style(flags, fill_slot, stroke_slot, sw_slot, fth_slot);
         expect(TokKind::RParen, "Expected ')'");
 
         if (rounded) { emit_op(OpCode::LOAD_LOCAL); emit_u8(r_slot); }
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fill_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(stroke_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sw_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
         emit_op(rounded ? OpCode::DRAW_ROUNDED_RECT : OpCode::DRAW_RECT);
         emit_u8(flags);
     }
@@ -1541,16 +1618,19 @@ private:
         uint8_t fill_slot   = alloc_temp_local();
         uint8_t stroke_slot = alloc_temp_local();
         uint8_t sw_slot     = alloc_temp_local();
+        uint8_t fth_slot    = alloc_temp_local();
         emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(fill_slot);
         emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(stroke_slot);
         emit_f32(2.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sw_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
 
-        parse_shape_style(flags, fill_slot, stroke_slot, sw_slot);
+        parse_shape_style(flags, fill_slot, stroke_slot, sw_slot, fth_slot);
         expect(TokKind::RParen, "Expected ')'");
 
         emit_op(OpCode::LOAD_LOCAL); emit_u8(fill_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(stroke_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sw_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
         emit_op(OpCode::DRAW_CIRCLE);
         emit_u8(flags);
     }
@@ -1563,11 +1643,13 @@ private:
 
         uint8_t w_slot   = alloc_temp_local();
         uint8_t col_slot = alloc_temp_local();
+        uint8_t fth_slot = alloc_temp_local();
         emit_f32(2.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(w_slot);
         emit_u32(pack_rgba(255, 255, 255, 255)); emit_op(OpCode::STORE_LOCAL); emit_u8(col_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
 
         while (match(TokKind::Comma)) {
-            const Token& key = expect(TokKind::Ident, "Expected 'width' or 'color'");
+            const Token& key = expect(TokKind::Ident, "Expected 'width', 'color', or 'feather'");
             expect(TokKind::Colon, "Expected ':'");
             if (key.text == "width") {
                 parse_expr();
@@ -1575,25 +1657,82 @@ private:
             } else if (key.text == "color" || key.text == "stroke") {
                 parse_color_expr();
                 emit_op(OpCode::STORE_LOCAL); emit_u8(col_slot);
+            } else if (key.text == "feather") {
+                parse_expr();
+                emit_op(OpCode::STORE_LOCAL); emit_u8(fth_slot);
             }
         }
         expect(TokKind::RParen, "Expected ')'");
 
         emit_op(OpCode::LOAD_LOCAL); emit_u8(w_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(col_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(fth_slot);
         emit_op(OpCode::DRAW_LINE);
         emit_u8(PRIM_HAS_STROKE);
+    }
+
+    bool try_parse_color_fn(std::string_view fn_name) {
+        if (fn_name == "rgba") {
+            expect(TokKind::LParen, "Expected '('");
+            parse_expr(); expect(TokKind::Comma, "Expected ','");
+            parse_expr(); expect(TokKind::Comma, "Expected ','");
+            parse_expr(); expect(TokKind::Comma, "Expected ','");
+            parse_expr();
+            expect(TokKind::RParen, "Expected ')'");
+            emit_op(OpCode::PACK_RGBA);
+            return true;
+        }
+        if (fn_name == "rgb") {
+            expect(TokKind::LParen, "Expected '('");
+            parse_expr(); expect(TokKind::Comma, "Expected ','");
+            parse_expr(); expect(TokKind::Comma, "Expected ','");
+            parse_expr();
+            expect(TokKind::RParen, "Expected ')'");
+            emit_f32(255.0f);
+            emit_op(OpCode::PACK_RGBA);
+            return true;
+        }
+        if (fn_name == "with_alpha") {
+            expect(TokKind::LParen, "Expected '('");
+            parse_color_expr();
+            expect(TokKind::Comma, "Expected ','");
+            parse_expr();
+            expect(TokKind::RParen, "Expected ')'");
+            emit_op(OpCode::SCALE_ALPHA);
+            return true;
+        }
+        if (fn_name == "mix_color") {
+            expect(TokKind::LParen, "Expected '('");
+            parse_color_expr();
+            expect(TokKind::Comma, "Expected ','");
+            parse_color_expr();
+            expect(TokKind::Comma, "Expected ','");
+            parse_expr();
+            expect(TokKind::RParen, "Expected ')'");
+            emit_op(OpCode::MIX_COLOR);
+            return true;
+        }
+        return false;
     }
 
     void parse_color_expr() {
         if (check(TokKind::Color)) { emit_u32(advance().color_val); return; }
         if (check(TokKind::Ident)) {
             const Token& id = advance();
+            if (check(TokKind::LParen) && try_parse_color_fn(id.text)) {
+                return;
+            }
+            auto lit = locals_.find(std::string(id.text));
+            if (lit != locals_.end()) {
+                emit_op(OpCode::LOAD_LOCAL);
+                emit_u8(lit->second);
+                return;
+            }
             auto it = palette_.find(std::string(id.text));
             if (it != palette_.end()) { emit_u32(it->second); return; }
-            error("Unknown palette color: " + std::string(id.text));
+            error("Unknown color or variable: " + std::string(id.text));
         }
-        error("Expected hex color or palette identifier");
+        error("Expected hex color, color expression, or palette identifier");
     }
 
     void parse_expr() { parse_tween(); }
@@ -1712,10 +1851,14 @@ private:
             return;
         }
 
+        if (check(TokKind::Color))  { emit_u32(advance().color_val); return; }
         if (check(TokKind::Number)) { emit_f32(static_cast<float>(advance().num_val)); return; }
         if (match(TokKind::LParen)) { parse_expr(); expect(TokKind::RParen, "Expected ')'"); return; }
         if (check(TokKind::Ident)) {
             const Token& id = advance();
+            if (check(TokKind::LParen) && try_parse_color_fn(id.text)) {
+                return;
+            }
             if (match(TokKind::LParen)) {
                 int argc = 0;
                 if (!check(TokKind::RParen)) {
@@ -1725,9 +1868,13 @@ private:
                 if (id.text == "abs" && argc == 1)             emit_op(OpCode::ABS);
                 else if (id.text == "sin" && argc == 1)        emit_op(OpCode::SIN);
                 else if (id.text == "cos" && argc == 1)        emit_op(OpCode::COS);
+                else if (id.text == "sqrt" && argc == 1)       emit_op(OpCode::SQRT);
+                else if (id.text == "exp" && argc == 1)        emit_op(OpCode::EXP);
                 else if (id.text == "floor" && argc == 1)      emit_op(OpCode::FLOOR);
+                else if (id.text == "pow" && argc == 2)        emit_op(OpCode::POW);
                 else if (id.text == "min" && argc == 2)        emit_op(OpCode::MIN);
                 else if (id.text == "max" && argc == 2)        emit_op(OpCode::MAX);
+                else if (id.text == "hash" && argc == 2)       emit_op(OpCode::HASH2);
                 else if (id.text == "clamp" && argc == 3)      emit_op(OpCode::CLAMP);
                 else if (id.text == "smoothstep" && argc == 3) emit_op(OpCode::SMOOTHSTEP);
                 else error("Unknown function or wrong arg count: " + std::string(id.text));
@@ -1742,11 +1889,17 @@ private:
             if (id.text == "height")      { emit_f32(float(prog_.height)); return; }
             if (id.text == "audio_level") { emit_op(OpCode::LOAD_AUDIO_LEVEL); return; }
             if (id.text == "bass")        { emit_op(OpCode::LOAD_AUDIO_BASS); return; }
+            if (id.text == "pi")          { emit_f32(3.14159265358979323846f); return; }
 
             auto it = locals_.find(std::string(id.text));
             if (it != locals_.end()) {
                 emit_op(OpCode::LOAD_LOCAL);
                 emit_u8(it->second);
+                return;
+            }
+            auto pit = palette_.find(std::string(id.text));
+            if (pit != palette_.end()) {
+                emit_u32(pit->second);
                 return;
             }
             error("Undefined identifier: " + std::string(id.text));

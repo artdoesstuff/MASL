@@ -169,6 +169,7 @@ flat out vec4  vParams;
 out vec2       vLocalPos;
 out vec2       vUV;
 out float      vPixelScale;
+flat out float vFeather;
 
 vec4 unpack_rgba8(uint c) {
     return vec4(float((c >>  0u) & 255u),
@@ -196,8 +197,10 @@ void main() {
     vStrokeCol = unpack_rgba8(floatBitsToUint(t0.w));
     vGeom      = t3;
     vParams    = t4;
+    vFeather   = max(t2.w, 0.0);
 
-    float pad = t4.y * 0.5 + 3.0;
+    float fpad = (vFeather > 1.05) ? (vFeather * 0.55) : 1.0;
+    float pad  = t4.y * 0.5 + fpad + 3.0;
     vec2 bmin, bmax;
     if (vType == 1u || vType == 2u) {
         bmin = t3.xy - vec2(pad);
@@ -252,6 +255,7 @@ flat in vec4  vParams;
 in vec2       vLocalPos;
 in vec2       vUV;
 in float      vPixelScale;
+flat in float vFeather;
 
 out vec4 oColor;
 
@@ -378,7 +382,18 @@ void main() {
         }
     }
 
-    float aa = 1.0 / vPixelScale;
+    float aa = (vFeather > 1.05) ? vFeather : (1.0 / vPixelScale);
+
+    if ((vFlags & 8u) != 0u && (vType == 1u || vType == 2u)) {
+        float gt = clamp((vLocalPos.y - vGeom.y) / max(vGeom.w, 1e-4), 0.0, 1.0);
+        vec4 gCol = mix(vFillCol, vStrokeCol, gt);
+        float fillAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+        vec4 outG = vec4(gCol.rgb, gCol.a * fillAlpha);
+        if (outG.a <= 0.001) discard;
+        oColor = outG;
+        return;
+    }
+
     vec4 col = vec4(0.0);
 
     if ((vFlags & 1u) != 0u) {
@@ -475,6 +490,37 @@ void main() {
             float bar = (1.0 - (curAspect / targetAspect)) * 0.5;
             if (vUV.y < bar || vUV.y > 1.0 - bar) col = uColor;
         }
+    } else if (uOp == 7) {
+        float thresh = clamp(uParams.x > 0.0 ? uParams.x : 0.62, 0.05, 0.98);
+        float inten  = (uParams.y > 0.0) ? uParams.y : 0.70;
+        float radSc  = (uParams.z > 0.0) ? uParams.z : 1.0;
+        vec2 px = radSc / uResolution;
+        vec3 innerSum = vec3(0.0);
+        vec3 outerSum = vec3(0.0);
+        for (int k = 0; k < 12; ++k) {
+            float ang = float(k) * 0.523598776;
+            vec2 dir = vec2(cos(ang), sin(ang));
+            vec3 s1 = texture(uTex, clamp(vUV + dir * 5.0 * px, 0.0, 1.0)).rgb;
+            vec3 s2 = texture(uTex, clamp(vUV + dir * 16.0 * px, 0.0, 1.0)).rgb;
+            innerSum += max(s1 - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
+            outerSum += max(s2 - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
+        }
+        vec3 bSelf = max(col.rgb - vec3(thresh), vec3(0.0)) / max(1.0 - thresh, 0.01);
+        vec3 bloom = (innerSum / 12.0) * 0.55 + (outerSum / 12.0) * 0.45 + bSelf * 0.12;
+        col.rgb += bloom * inten;
+    } else if (uOp == 8) {
+        float strength = (uParams.x > 0.0) ? uParams.x : 0.55;
+        float exponent = (uParams.y > 0.0) ? uParams.y : 2.2;
+        vec2 q = vUV * 2.0 - 1.0;
+        float rr = clamp(length(q) / 1.35, 0.0, 1.0);
+        float v  = 1.0 - strength * pow(rr, exponent);
+        float lum = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+        col.rgb *= clamp(v + 0.22 * max(lum - 0.85, 0.0), 0.0, 1.0);
+    } else if (uOp == 9) {
+        float amt = clamp(uParams.x, 0.0, 1.0);
+        vec3 c = clamp(col.rgb, 0.0, 1.0);
+        vec3 s = c * c * (3.0 - 2.0 * c);
+        col.rgb = mix(c, s, amt);
     }
     oColor = col;
 }

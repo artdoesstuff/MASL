@@ -290,6 +290,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::ABS: { push(std::fabs(pop())); break; }
             case OpCode::SIN: { push(std::sin(pop())); break; }
             case OpCode::COS: { push(std::cos(pop())); break; }
+            case OpCode::SQRT: { float v = pop(); push(v > 0.0f ? std::sqrt(v) : 0.0f); break; }
+            case OpCode::POW:  { float b = pop(), a = pop(); push(std::pow(std::max(a, 0.0f), b)); break; }
+            case OpCode::EXP:  { push(std::exp(std::clamp(pop(), -30.0f, 30.0f))); break; }
             case OpCode::MIN: { float b = pop(), a = pop(); push(std::min(a, b)); break; }
             case OpCode::MAX: { float b = pop(), a = pop(); push(std::max(a, b)); break; }
             case OpCode::CLAMP: {
@@ -302,6 +305,46 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 float x = pop(), e1 = pop(), e0 = pop();
                 float t = std::clamp((x - e0) / (e1 - e0 + 1e-6f), 0.0f, 1.0f);
                 push(t * t * (3.0f - 2.0f * t));
+                break;
+            }
+            case OpCode::HASH2: {
+                float fb = pop(), fa = pop();
+                uint32_t a = static_cast<uint32_t>(std::llround(double(fa)));
+                uint32_t b = static_cast<uint32_t>(std::llround(double(fb)));
+                uint32_t x = (a * 73856093u) ^ ((b + 10u) * 19349663u);
+                x = (x ^ (x >> 13)) * 1274126177u;
+                x ^= (x >> 16);
+                push(float(x % 100003u) / 100003.0f);
+                break;
+            }
+            case OpCode::PACK_RGBA: {
+                uint8_t a = static_cast<uint8_t>(std::clamp(pop(), 0.0f, 255.0f));
+                uint8_t b = static_cast<uint8_t>(std::clamp(pop(), 0.0f, 255.0f));
+                uint8_t g = static_cast<uint8_t>(std::clamp(pop(), 0.0f, 255.0f));
+                uint8_t r = static_cast<uint8_t>(std::clamp(pop(), 0.0f, 255.0f));
+                push(u32_to_f32_bits(pack_rgba(r, g, b, a)));
+                break;
+            }
+            case OpCode::SCALE_ALPHA: {
+                float    alpha01 = std::clamp(pop(), 0.0f, 1.0f);
+                uint32_t col     = f32_to_u32_bits(pop());
+                uint8_t  a       = static_cast<uint8_t>(std::round(float((col >> 24) & 0xFFu) * alpha01));
+                uint32_t out_col = (col & 0x00FFFFFFu) | (uint32_t(a) << 24);
+                push(u32_to_f32_bits(out_col));
+                break;
+            }
+            case OpCode::MIX_COLOR: {
+                float    t  = std::clamp(pop(), 0.0f, 1.0f);
+                uint32_t c1 = f32_to_u32_bits(pop());
+                uint32_t c0 = f32_to_u32_bits(pop());
+                auto mix8 = [t](uint32_t a, uint32_t b) -> uint8_t {
+                    float fa = float(a & 0xFFu);
+                    float fb = float(b & 0xFFu);
+                    return static_cast<uint8_t>(std::clamp(fa + (fb - fa) * t, 0.0f, 255.0f));
+                };
+                uint32_t res = pack_rgba(mix8(c0, c1), mix8(c0 >> 8, c1 >> 8),
+                                         mix8(c0 >> 16, c1 >> 16), mix8(c0 >> 24, c1 >> 24));
+                push(u32_to_f32_bits(res));
                 break;
             }
 
@@ -494,6 +537,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::DRAW_RECT: {
                 uint8_t  flags    = read_u8();
+                float    feather  = std::max(0.0f, pop());
                 float    stroke_w = pop();
                 uint32_t stroke   = f32_to_u32_bits(pop());
                 uint32_t fill     = f32_to_u32_bits(pop());
@@ -510,7 +554,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 c.fill_color   = fill;
                 c.stroke_color = stroke;
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
-                c.feather      = 1.0f;
+                c.feather      = feather;
                 c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
                 c.params[1] = stroke_w;
                 break;
@@ -518,6 +562,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::DRAW_ROUNDED_RECT: {
                 uint8_t  flags    = read_u8();
+                float    feather  = std::max(0.0f, pop());
                 float    stroke_w = pop();
                 uint32_t stroke   = f32_to_u32_bits(pop());
                 uint32_t fill     = f32_to_u32_bits(pop());
@@ -535,7 +580,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 c.fill_color   = fill;
                 c.stroke_color = stroke;
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
-                c.feather      = 1.0f;
+                c.feather      = feather;
                 c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
                 c.params[0] = r; c.params[1] = stroke_w;
                 break;
@@ -543,6 +588,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::DRAW_CIRCLE: {
                 uint8_t  flags    = read_u8();
+                float    feather  = std::max(0.0f, pop());
                 float    stroke_w = pop();
                 uint32_t stroke   = f32_to_u32_bits(pop());
                 uint32_t fill     = f32_to_u32_bits(pop());
@@ -558,20 +604,21 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 c.fill_color   = fill;
                 c.stroke_color = stroke;
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
-                c.feather      = 1.0f;
+                c.feather      = feather;
                 c.geom[0] = cx; c.geom[1] = cy; c.geom[2] = r; c.geom[3] = r;
                 c.params[0] = r; c.params[1] = stroke_w;
                 break;
             }
 
             case OpCode::DRAW_LINE: {
-                uint8_t  flags = read_u8();
-                uint32_t color = f32_to_u32_bits(pop());
-                float    width = pop();
-                float    y1    = pop();
-                float    x1    = pop();
-                float    y0    = pop();
-                float    x0    = pop();
+                uint8_t  flags   = read_u8();
+                float    feather = std::max(0.0f, pop());
+                uint32_t color   = f32_to_u32_bits(pop());
+                float    width   = pop();
+                float    y1      = pop();
+                float    x1      = pop();
+                float    y0      = pop();
+                float    x0      = pop();
                 if (!ensure_layer()) return false;
                 if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
@@ -580,7 +627,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 c.flags        = flags;
                 c.stroke_color = color;
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
-                c.feather      = 1.0f;
+                c.feather      = feather;
                 c.geom[0] = x0; c.geom[1] = y0; c.geom[2] = x1; c.geom[3] = y1;
                 c.params[1] = width;
                 break;
@@ -777,6 +824,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::END_PATH: {
                 uint8_t  flags    = read_u8();
+                float    feather  = std::max(0.0f, pop());
                 float    stroke_w = pop();
                 uint32_t stroke   = f32_to_u32_bits(pop());
                 uint32_t fill     = f32_to_u32_bits(pop());
@@ -792,7 +840,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                     c.fill_color   = fill;
                     c.stroke_color = stroke;
                     std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
-                    c.feather      = 1.0f;
+                    c.feather      = feather;
                     c.geom[0]      = pb.min_x;
                     c.geom[1]      = pb.min_y;
                     c.geom[2]      = pb.max_x;

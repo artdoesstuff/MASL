@@ -52,7 +52,8 @@ enum PrimFlags : uint32_t {
     PRIM_NONE         = 0,
     PRIM_HAS_FILL     = 1 << 0,
     PRIM_HAS_STROKE   = 1 << 1,
-    PRIM_SCREEN_SPACE = 1 << 2
+    PRIM_SCREEN_SPACE = 1 << 2,
+    PRIM_GRADIENT_V   = 1 << 3
 };
 
 constexpr uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noexcept {
@@ -123,7 +124,10 @@ enum class PostOpType : uint32_t {
     Threshold      = 3,
     ChromaticShift = 4,
     BoxBlur        = 5,
-    Letterbox      = 6
+    Letterbox      = 6,
+    Bloom          = 7,
+    Vignette       = 8,
+    Contrast       = 9
 };
 
 struct alignas(16) PostPass {
