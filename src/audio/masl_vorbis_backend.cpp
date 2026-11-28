@@ -85,15 +85,16 @@ ma_result vorbis_ds_get_length(ma_data_source* pDataSource, ma_uint64* pLength) 
     return MA_SUCCESS;
 }
 
-ma_data_source_vtable g_vorbis_ds_vtable = {
-    vorbis_ds_read,
-    vorbis_ds_seek,
-    vorbis_ds_get_data_format,
-    vorbis_ds_get_cursor,
-    vorbis_ds_get_length,
-    nullptr,
-    0
-};
+ma_data_source_vtable make_vorbis_ds_vtable() noexcept {
+    ma_data_source_vtable vt{};
+    vt.onRead          = vorbis_ds_read;
+    vt.onSeek          = vorbis_ds_seek;
+    vt.onGetDataFormat = vorbis_ds_get_data_format;
+    vt.onGetCursor     = vorbis_ds_get_cursor;
+    vt.onGetLength     = vorbis_ds_get_length;
+    return vt;
+}
+ma_data_source_vtable g_vorbis_ds_vtable = make_vorbis_ds_vtable();
 
 ma_result init_ds_from_stb(stb_vorbis* v,
                            std::vector<uint8_t>&& owned_buf,
@@ -217,14 +218,15 @@ void vorbis_backend_uninit(void* /*pUserData*/,
     delete self;
 }
 
-ma_decoding_backend_vtable g_vorbis_backend_vtable = {
-    vorbis_backend_init,
-    vorbis_backend_init_file,
-    nullptr,
-    vorbis_backend_init_memory,
-    vorbis_backend_uninit,
-    nullptr
-};
+ma_decoding_backend_vtable make_vorbis_backend_vtable() noexcept {
+    ma_decoding_backend_vtable vt{};
+    vt.onInit       = vorbis_backend_init;
+    vt.onInitFile   = vorbis_backend_init_file;
+    vt.onInitMemory = vorbis_backend_init_memory;
+    vt.onUninit     = vorbis_backend_uninit;
+    return vt;
+}
+ma_decoding_backend_vtable g_vorbis_backend_vtable = make_vorbis_backend_vtable();
 
 } // namespace
 
