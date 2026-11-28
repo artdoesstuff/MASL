@@ -31,6 +31,8 @@ FetchContent_MakeAvailable(miniaudio)
 add_library(melovio STATIC
     src/masl_c_api.cpp
     src/audio/masl_audio.cpp
+    src/audio/masl_stb_vorbis.c
+    src/audio/masl_vorbis_backend.cpp
     src/compiler/compiler.cpp
     src/font/masl_font.cpp
     src/vm/vm.cpp

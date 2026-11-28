@@ -19,8 +19,10 @@ constexpr uint32_t hud_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) no
 }
 
 struct PlayerAudio {
-    ma_engine engine{};
-    bool      engine_ok    = false;
+    ma_resource_manager rm{};
+    bool                rm_ok = false;
+    ma_engine           engine{};
+    bool                engine_ok    = false;
     ma_sound  sound{};
     bool      sound_loaded = false;
     uint32_t  sample_rate  = 44100;
@@ -28,9 +30,22 @@ struct PlayerAudio {
     float     offset_sec   = 0.0f;
 
     bool init() {
-        ma_result r = ma_engine_init(nullptr, &engine);
+        auto* vorbis_vt = static_cast<ma_decoding_backend_vtable*>(
+            const_cast<void*>(masl_get_miniaudio_vorbis_backend()));
+        ma_decoding_backend_vtable* custom_backends[] = { vorbis_vt };
+
+        ma_resource_manager_config rm_cfg = ma_resource_manager_config_init();
+        rm_cfg.ppCustomDecodingBackendVTables = custom_backends;
+        rm_cfg.customDecodingBackendCount     = 1;
+        rm_ok = (ma_resource_manager_init(&rm_cfg, &rm) == MA_SUCCESS);
+
+        ma_engine_config eng_cfg = ma_engine_config_init();
+        if (rm_ok) eng_cfg.pResourceManager = &rm;
+
+        ma_result r = ma_engine_init(&eng_cfg, &engine);
         engine_ok = (r == MA_SUCCESS);
         if (!engine_ok) {
+            if (rm_ok) { ma_resource_manager_uninit(&rm); rm_ok = false; }
             std::fprintf(stderr, "[MASL] Audio device unavailable (err %d); continuing muted\n", int(r));
         }
         return engine_ok;
@@ -108,6 +123,10 @@ struct PlayerAudio {
         if (engine_ok) {
             ma_engine_uninit(&engine);
             engine_ok = false;
+        }
+        if (rm_ok) {
+            ma_resource_manager_uninit(&rm);
+            rm_ok = false;
         }
     }
 };

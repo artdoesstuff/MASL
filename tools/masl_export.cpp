@@ -176,15 +176,19 @@ enum class ExportMode {
 
 struct ExportOptions {
     fs::path    script_path;
-    ExportMode  mode         = ExportMode::PngSequence;
-    fs::path    png_dir      = "out_frames";
-    fs::path    mp4_path     = "output.mp4";
-    std::string ffmpeg_bin   = "ffmpeg";
-    uint32_t    width        = 0;
-    uint32_t    height       = 0;
-    float       fps          = 0.0f;
-    float       start_sec    = 0.0f;
-    float       duration_sec = -1.0f;
+    ExportMode  mode             = ExportMode::PngSequence;
+    fs::path    png_dir          = "out_frames";
+    fs::path    mp4_path         = "output.mp4";
+    std::string ffmpeg_bin       = "ffmpeg";
+    fs::path    audio_path;
+    bool        has_audio        = false;
+    float       audio_offset_sec = 0.0f;
+    bool        has_audio_offset = false;
+    uint32_t    width            = 0;
+    uint32_t    height           = 0;
+    float       fps              = 0.0f;
+    float       start_sec        = 0.0f;
+    float       duration_sec     = -1.0f;
     std::vector<std::pair<std::string, std::string>> vars;
 };
 
@@ -201,6 +205,8 @@ void print_usage(const char* argv0) {
         "  --fps <rate>          Override framerate\n"
         "  --start <sec>         Start timestamp in seconds (default: 0.0)\n"
         "  --duration <sec>      Duration to render in seconds (default: full timeline)\n"
+        "  --audio <file>        Supply/override audio track (MP3, WAV, FLAC, OGG)\n"
+        "  --audio-offset <sec>  Audio sync offset in seconds (default: 0.0)\n"
         "  --ffmpeg-bin <path>   Path to ffmpeg executable (default: ffmpeg)\n"
         "  --var key=value       Override template variable (repeatable)\n",
         argv0);
@@ -234,6 +240,12 @@ bool parse_args(int argc, char** argv, ExportOptions& opts) {
             opts.start_sec = std::strtof(argv[++i], nullptr);
         } else if (arg == "--duration" && i + 1 < argc) {
             opts.duration_sec = std::strtof(argv[++i], nullptr);
+        } else if (arg == "--audio" && i + 1 < argc) {
+            opts.has_audio = true;
+            opts.audio_path = argv[++i];
+        } else if (arg == "--audio-offset" && i + 1 < argc) {
+            opts.has_audio_offset = true;
+            opts.audio_offset_sec = std::strtof(argv[++i], nullptr);
         } else if (arg == "--ffmpeg-bin" && i + 1 < argc) {
             opts.ffmpeg_bin = argv[++i];
         } else if (arg == "--var" && i + 1 < argc) {
@@ -270,9 +282,24 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (opts.has_audio) {
+        std::error_code ec;
+        if (!fs::is_regular_file(opts.audio_path, ec)) {
+            std::fprintf(stderr, "[masl_export] Audio file not found: %s\n",
+                         opts.audio_path.string().c_str());
+            return 1;
+        }
+    }
+
     masl_engine_t* engine = masl_create(8 * 1024 * 1024);
     for (const auto& kv : opts.vars) {
         masl_set_var(engine, kv.first.c_str(), kv.second.c_str());
+    }
+    if (opts.has_audio) {
+        masl_set_audio(engine, opts.audio_path.string().c_str(),
+                       opts.has_audio_offset ? opts.audio_offset_sec : 0.0f);
+    } else if (opts.has_audio_offset) {
+        masl_set_audio_offset(engine, opts.audio_offset_sec);
     }
 
     std::string script_path_str = opts.script_path.string();
@@ -351,7 +378,7 @@ int main(int argc, char** argv) {
 
         cmd_ss << "-c:v libx264 -pix_fmt yuv420p -crf 18 ";
         if (!audio_path.empty()) {
-            cmd_ss << "-c:a aac -shortest ";
+            cmd_ss << "-map 0:v:0 -map 1:a:0 -c:a aac -b:a 192k -shortest ";
         }
         cmd_ss << "\"" << opts.mp4_path.string() << "\"";
 
@@ -376,6 +403,13 @@ int main(int argc, char** argv) {
         pipe_out = stdout;
     }
 
+    if (opts.mode != ExportMode::RawStdout) {
+        const char* active_audio = masl_get_audio_path(engine);
+        if (active_audio && *active_audio) {
+            std::fprintf(stderr, "[masl_export] Audio: %s (offset %.2fs)\n",
+                         active_audio, masl_get_audio_offset(engine));
+        }
+    }
     std::fprintf(stderr, "[masl_export] Rendering %u frames (%ux%u @ %.2f fps)...\n",
                  frame_count, out_w, out_h, out_fps);
 

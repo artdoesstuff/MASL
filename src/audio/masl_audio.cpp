@@ -1,4 +1,5 @@
 #include "masl_audio.hpp"
+#include "masl_vorbis_backend.hpp"
 #include "miniaudio.h"
 #include <algorithm>
 #include <cmath>
@@ -16,11 +17,16 @@ bool analyze_audio_file(const std::string& file_path,
     constexpr ma_uint32 SAMPLE_RATE = 44100;
     constexpr float PI = 3.14159265358979323846f;
 
+    ma_decoding_backend_vtable* custom_backends[] = { get_vorbis_backend_vtable() };
     ma_decoder_config dec_cfg = ma_decoder_config_init(ma_format_f32, 1, SAMPLE_RATE);
+    dec_cfg.ppCustomBackendVTables = custom_backends;
+    dec_cfg.customBackendCount     = 1;
+
     ma_decoder decoder{};
     ma_result res = ma_decoder_init_file(file_path.c_str(), &dec_cfg, &decoder);
     if (res != MA_SUCCESS) {
-        out_error = "Failed to decode audio file '" + file_path + "' (miniaudio error " +
+        out_error = "Failed to decode audio file '" + file_path +
+                    "' (supported formats: MP3, WAV, FLAC, OGG; miniaudio error " +
                     std::to_string(int(res)) + ")";
         return false;
     }

@@ -24,9 +24,12 @@ typedef struct {
 masl_engine_t* masl_create(size_t frame_arena_bytes);
 void           masl_destroy(masl_engine_t* engine);
 
-// Pre-compile template variable overrides (--var name=value)
+// Pre-compile template variable & audio overrides (--var, --audio)
 void           masl_clear_vars(masl_engine_t* engine);
 bool           masl_set_var(masl_engine_t* engine, const char* name, const char* value);
+void           masl_clear_audio(masl_engine_t* engine);
+bool           masl_set_audio(masl_engine_t* engine, const char* file_path, float offset_sec);
+bool           masl_set_audio_offset(masl_engine_t* engine, float offset_sec);
 
 bool           masl_compile(masl_engine_t* engine, const char* source, size_t length);
 bool           masl_compile_with_path(masl_engine_t* engine,
@@ -54,6 +57,7 @@ const char*    masl_get_shot_name(const masl_engine_t* engine, uint32_t index);
 // Declared audio track metadata (empty string if none)
 const char*    masl_get_audio_path(const masl_engine_t* engine);
 float          masl_get_audio_offset(const masl_engine_t* engine);
+const void*    masl_get_miniaudio_vorbis_backend(void);
 
 // Evaluates bytecode at `time_sec` (zero heap allocations).
 const void*    masl_eval_frame(masl_engine_t* engine, float time_sec);

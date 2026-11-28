@@ -414,8 +414,9 @@ public:
     Compiler(std::vector<Token> tokens,
              CompiledProgram& prog,
              std::string_view source_path,
-             const std::unordered_map<std::string, std::string>* cli_vars)
-        : toks_(std::move(tokens)), prog_(prog) {
+             const std::unordered_map<std::string, std::string>* cli_vars,
+             const AudioOverride* audio_override)
+        : toks_(std::move(tokens)), prog_(prog), audio_override_(audio_override) {
         std::error_code ec;
         if (!source_path.empty()) {
             fs::path p(source_path);
@@ -446,6 +447,20 @@ public:
         float timeline_cursor = 0.0f;
         parse_top_level(timeline_cursor);
 
+        if (audio_override_) {
+            if (audio_override_->has_path) {
+                std::error_code ec;
+                fs::path ap(audio_override_->file_path);
+                fs::path abs = ap.is_absolute() ? ap : (fs::current_path(ec) / ap);
+                fs::path can = fs::weakly_canonical(abs, ec);
+                prog_.audio = AudioTrackDef{};
+                prog_.audio.file_path = (ec ? abs.lexically_normal() : can).string();
+            }
+            if (audio_override_->has_offset) {
+                prog_.audio.offset_sec = audio_override_->offset_sec;
+            }
+        }
+
         if (!prog_.audio.file_path.empty()) {
             std::string audio_err;
             if (!analyze_audio_file(prog_.audio.file_path,
@@ -462,6 +477,7 @@ public:
 private:
     std::vector<Token> toks_;
     CompiledProgram& prog_;
+    const AudioOverride* audio_override_ = nullptr;
     size_t idx_ = 0;
 
     fs::path current_dir_;
@@ -2908,13 +2924,14 @@ bool compile_masl(std::string_view source,
                   CompiledProgram& out_program,
                   std::string& out_error,
                   std::string_view source_path,
-                  const std::unordered_map<std::string, std::string>* cli_vars) {
+                  const std::unordered_map<std::string, std::string>* cli_vars,
+                  const AudioOverride* audio_override) {
     try {
         CompiledProgram candidate{};
         candidate.compile_id = g_compile_seq.fetch_add(1, std::memory_order_relaxed);
         Lexer lexer(source);
         auto tokens = lexer.tokenize();
-        Compiler compiler(std::move(tokens), candidate, source_path, cli_vars);
+        Compiler compiler(std::move(tokens), candidate, source_path, cli_vars, audio_override);
         compiler.parse_program();
         out_program = std::move(candidate);
         return true;

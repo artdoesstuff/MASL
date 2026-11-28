@@ -2,6 +2,8 @@
 #include "ir/masl_ir.hpp"
 #include <cassert>
 #include <cmath>
+#include <cstdint>
+#include <filesystem>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -226,7 +228,50 @@ shot "flow" (1.0s) {
         assert(masl_eval_frame(eng, 0.0f) == nullptr);
     }
 
+    // 13. Test masl_set_audio / masl_set_audio_offset + audio_level/bass reactivity
+    {
+        namespace fs = std::filesystem;
+        fs::path wav_path = fs::temp_directory_path() / "masl_test_tone.wav";
+        {
+            constexpr uint32_t sr = 44100;
+            constexpr uint32_t nsamples = sr / 2; // 0.5s
+            constexpr uint32_t data_bytes = nsamples * 2;
+            std::ofstream wf(wav_path, std::ios::binary);
+            auto w32 = [&](uint32_t v) { wf.write(reinterpret_cast<const char*>(&v), 4); };
+            auto w16 = [&](uint16_t v) { wf.write(reinterpret_cast<const char*>(&v), 2); };
+            wf.write("RIFF", 4); w32(36 + data_bytes); wf.write("WAVE", 4);
+            wf.write("fmt ", 4); w32(16); w16(1); w16(1); w32(sr); w32(sr * 2); w16(2); w16(16);
+            wf.write("data", 4); w32(data_bytes);
+            for (uint32_t i = 0; i < nsamples; ++i) {
+                float s = 0.8f * std::sin(2.0f * 3.14159265f * 80.0f * float(i) / float(sr));
+                int16_t pcm = static_cast<int16_t>(s * 32767.0f);
+                wf.write(reinterpret_cast<const char*>(&pcm), 2);
+            }
+        }
+
+        const char* audio_src = R"MASL(
+canvas 320x180 @ 10fps
+shot "a" (0.5s) {
+  circle(160, 90, r: 20.0 + audio_level * 40.0 + bass * 20.0, fill: #FFF)
+}
+)MASL";
+        assert(masl_set_audio(eng, wav_path.string().c_str(), 0.05f));
+        assert(masl_compile(eng, audio_src, std::strlen(audio_src)));
+        assert(std::string(masl_get_audio_path(eng)) == fs::weakly_canonical(wav_path).string());
+        assert(std::fabs(masl_get_audio_offset(eng) - 0.05f) < 1e-4f);
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.2f));
+        assert(pkt && pkt->command_count == 1);
+        assert(pkt->commands[0].geom[2] > 40.0f);
+
+        // Missing audio file must fail cleanly
+        assert(masl_set_audio(eng, "nonexistent_audio_12345.ogg", 0.0f));
+        assert(!masl_compile(eng, audio_src, std::strlen(audio_src)));
+        masl_clear_audio(eng);
+        std::error_code ec;
+        fs::remove(wav_path, ec);
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 12 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 13 VM/compiler regression tests passed.\n");
     return 0;
 }

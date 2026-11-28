@@ -1,4 +1,5 @@
 #include "masl.h"
+#include "audio/masl_vorbis_backend.hpp"
 #include "backends/gl/masl_gl.hpp"
 #include "compiler/compiler.hpp"
 #include "font/masl_font.hpp"
@@ -18,6 +19,7 @@ struct masl_engine {
     masl::FramePacket                            packet{};
     std::string                                  last_error;
     std::unordered_map<std::string, std::string> cli_vars;
+    masl::AudioOverride                          audio_override;
     std::string                                  loaded_font_path;
     bool                                         hud_active = false;
 
@@ -66,6 +68,27 @@ bool masl_set_var(masl_engine_t* engine, const char* name, const char* value) {
     return true;
 }
 
+void masl_clear_audio(masl_engine_t* engine) {
+    if (!engine) return;
+    engine->audio_override = masl::AudioOverride{};
+}
+
+bool masl_set_audio(masl_engine_t* engine, const char* file_path, float offset_sec) {
+    if (!engine || !file_path || !*file_path) return false;
+    engine->audio_override.has_path   = true;
+    engine->audio_override.file_path  = std::string(file_path);
+    engine->audio_override.has_offset = true;
+    engine->audio_override.offset_sec = offset_sec;
+    return true;
+}
+
+bool masl_set_audio_offset(masl_engine_t* engine, float offset_sec) {
+    if (!engine) return false;
+    engine->audio_override.has_offset = true;
+    engine->audio_override.offset_sec = offset_sec;
+    return true;
+}
+
 bool masl_compile(masl_engine_t* engine, const char* source, size_t length) {
     return masl_compile_with_path(engine, source, length, nullptr);
 }
@@ -80,7 +103,8 @@ bool masl_compile_with_path(masl_engine_t* engine,
                             engine->program,
                             engine->last_error,
                             file_path ? std::string_view(file_path) : std::string_view{},
-                            &engine->cli_vars)) {
+                            &engine->cli_vars,
+                            &engine->audio_override)) {
         return false;
     }
     if (engine->program.font_path != engine->loaded_font_path) {
@@ -167,6 +191,10 @@ const char* masl_get_audio_path(const masl_engine_t* engine) {
 float masl_get_audio_offset(const masl_engine_t* engine) {
     if (!engine) return 0.0f;
     return engine->program.audio.offset_sec;
+}
+
+const void* masl_get_miniaudio_vorbis_backend(void) {
+    return static_cast<const void*>(masl::get_vorbis_backend_vtable());
 }
 
 const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {
