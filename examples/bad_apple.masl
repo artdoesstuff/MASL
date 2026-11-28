@@ -1,5 +1,5 @@
 // Everything scales cleanly from a 640x480 reference frame via U = height / 480.0.
-// Uncomment the line below if your audio file is placed alongside the script:
+// Uncomment the line below if your audio file is placed alongside the script (or pass --audio to masl_export):
 // audio "bad_apple_orchestral_cinematic_remix.mp3"
 
 canvas 1280x960 @ 24fps
@@ -55,18 +55,17 @@ rig TreeBranch(x, y, ang, len, wid, dep, U, ox, seed) {
   }
 
   let is_tip = 0
-  if dep >= 7 { is_tip = 1 }
-  if len < 6.0 * U { is_tip = 1 }
+  if dep >= 8 || len < 6.0 * U { is_tip = 1 }
 
   if is_tip > 0 {
     let skip_moon = 0
-    if x2 > ox + 0.60 * 640.0 * U {
-      if hash(seed, 69) < 0.75 { skip_moon = 1 }
+    if x2 > ox + 0.60 * 640.0 * U && hash(seed, 69) < 0.75 {
+      skip_moon = 1
     }
     if skip_moon == 0 {
       let cr = (15.0 + 12.0 * hash(seed, 70)) * U
       circle(x2, y2, r: cr, fill: white)
-      let nleaves = floor((cr / U) * 0.9)
+      let nleaves = floor((cr / U) * 1.6)
       for k in 0..nleaves {
         let a = hash(seed + k * 17, 80) * 2.0 * pi
         let d = cr * (0.75 + 0.45 * hash(seed + k * 23, 81))
@@ -76,16 +75,21 @@ rig TreeBranch(x, y, ang, len, wid, dep, U, ox, seed) {
       }
     }
   } else {
-    if dep == 6 {
-      if hash(seed, 71) < 0.35 {
+    if dep == 6 && hash(seed, 71) < 0.35 {
+      let skip6 = 0
+      if x2 > ox + 0.60 * 640.0 * U && hash(seed, 73) < 0.75 {
+        skip6 = 1
+      }
+      if skip6 == 0 {
         let cr6 = (10.0 + 7.0 * hash(seed, 72)) * U
         circle(x2, y2, r: cr6, fill: white)
-        let n6 = floor((cr6 / U) * 0.8)
+        let n6 = floor((cr6 / U) * 1.6)
         for k in 0..n6 {
           let a = hash(seed + k * 19, 84) * 2.0 * pi
           let d = cr6 * (0.75 + 0.45 * hash(seed + k * 23, 85))
           let lL = (6.0 + 6.0 * hash(seed + k * 29, 86)) * U
-          LensPetal(x2 + cos(a) * d, y2 + sin(a) * d, a, lL, lL * 0.27, white)
+          let la = a + (-0.6 + 1.2 * hash(seed + k * 31, 87))
+          LensPetal(x2 + cos(a) * d, y2 + sin(a) * d, la, lL, lL * 0.27, white)
         }
       }
     }
@@ -147,9 +151,9 @@ shot "bad_apple_mv" (228.0s) {
         let sf = 0.25 + 0.65 * hash(i, 5)
         let br = sb * (0.82 + 0.18 * sin(sf * time + sp)) * (1.0 - 0.6 * (sy / height))
 
-        circle(sx, sy, r: 1.4 * U, fill: with_alpha(white, clamp(br * 0.90, 0.0, 1.0)), falloff: 0.42 * U)
+        circle(sx, sy, r: 1.8 * U, fill: with_alpha(white, clamp(br * 0.85, 0.0, 1.0)), falloff: 0.48 * U)
         if sb > 0.5 {
-          circle(sx, sy, r: 4.2 * U, fill: with_alpha(white, clamp(br * 0.45, 0.0, 1.0)), falloff: 1.1 * U)
+          circle(sx, sy, r: 4.5 * U, fill: with_alpha(white, clamp(br * 0.38, 0.0, 1.0)), falloff: 1.2 * U)
         }
       }
     }
@@ -168,7 +172,7 @@ shot "bad_apple_mv" (228.0s) {
       circle(mx, my, r: R * 6.0,  fill: with_alpha(white, 0.55), falloff: R * 0.9)
     }
     layer moon_disc {
-      circle(mx, my, r: R, fill: white, limb: 0.05, tex: 7.0 * U)
+      circle(mx, my, r: R, fill: white, limb: 0.05, tex: 3.5 * U)
     }
   }
 
@@ -177,7 +181,7 @@ shot "bad_apple_mv" (228.0s) {
   let pet_wrap   = width + 40.0 * U
   let pet_shrink = 1.0 - smoothstep(218.0, 228.0, time)
 
-  layer far_petals(blur: 0.9 * U) {
+  layer far_petals(blur: 0.65 * U) {
     for i in 0..NPET {
       if hash(i, 900) < 0.42 {
         let spd  = 0.55
@@ -218,8 +222,9 @@ shot "bad_apple_mv" (228.0s) {
   let vis = smoothstep(16.0, 23.0, time) * (1.0 - smoothstep(214.0, 226.0, time))
   if vis > 0.001 {
     layer ground_haze(blend: add, opacity: vis) {
-      gradient_rect(0, height * 0.66, width, height * 0.34,
-                    top: black, bottom: with_alpha(white, 0.10), power: 2.2)
+      gradient_rect(0, height * 0.45, width, height * 0.48,
+                    top: with_alpha(white, 0.0), bottom: with_alpha(white, 0.10), power: 2.8)
+      rect(0, height * 0.93, width, height * 0.07, fill: with_alpha(white, 0.10))
     }
 
     let amp  = (2.5 + 8.0 * 0.7) * U
@@ -243,40 +248,38 @@ shot "bad_apple_mv" (228.0s) {
   }
 
   // ---- Mid petals
-  layer mid_petals(blur: 0.5 * U) {
+  layer mid_petals(blur: 0.42 * U) {
     for i in 0..NPET {
       let sel = hash(i, 900)
-      if sel >= 0.42 {
-        if sel < 0.80 {
-          let spd  = 1.0
-          let y0   = hash(i, 901) * pet_cyc
-          let vs   = (0.7 + 0.6 * hash(i, 902)) * 38.0 * spd * U
-          let yy   = y0 + vs * time
-          let n    = floor(yy / pet_cyc)
-          let t_enter = (n * pet_cyc - y0) / vs
-          let t_mid   = max(t_enter, 0.0) + 0.5 * pet_cyc / vs
-          let dens    = 0.6 * smoothstep(2.0, 8.0, t_mid) * (1.0 - smoothstep(205.0, 217.0, t_mid))
+      if sel >= 0.42 && sel < 0.80 {
+        let spd  = 1.0
+        let y0   = hash(i, 901) * pet_cyc
+        let vs   = (0.7 + 0.6 * hash(i, 902)) * 38.0 * spd * U
+        let yy   = y0 + vs * time
+        let n    = floor(yy / pet_cyc)
+        let t_enter = (n * pet_cyc - y0) / vs
+        let t_mid   = max(t_enter, 0.0) + 0.5 * pet_cyc / vs
+        let dens    = 0.6 * smoothstep(2.0, 8.0, t_mid) * (1.0 - smoothstep(205.0, 217.0, t_mid))
 
-          if hash(i, n) < dens {
-            let amp  = (8.0 + 18.0 * hash(i, 903)) * U
-            let fr   = 0.9 + 1.2 * hash(i, 904)
-            let ph   = hash(i, 905) * 2.0 * pi
-            let dr   = (3.0 + 9.0 * hash(i, 906)) * spd * U
-            let rot0 = hash(i, 907) * 2.0 * pi
-            let rs   = (-2.0 + 4.0 * hash(i, 908)) * spd
-            let L    = (5.5 + 4.0 * hash(i, 909)) * U * pet_shrink
-            let wr   = 0.30 + 0.15 * hash(i, 910)
-            let x0   = hash(i, 911) * pet_wrap
+        if hash(i, n) < dens {
+          let amp  = (8.0 + 18.0 * hash(i, 903)) * U
+          let fr   = 0.9 + 1.2 * hash(i, 904)
+          let ph   = hash(i, 905) * 2.0 * pi
+          let dr   = (3.0 + 9.0 * hash(i, 906)) * spd * U
+          let rot0 = hash(i, 907) * 2.0 * pi
+          let rs   = (-2.0 + 4.0 * hash(i, 908)) * spd
+          let L    = (5.5 + 4.0 * hash(i, 909)) * U * pet_shrink
+          let wr   = 0.30 + 0.15 * hash(i, 910)
+          let x0   = hash(i, 911) * pet_wrap
 
-            if L > 1.0 * U {
-              let Li  = max(L, 3.0 * U)
-              let wi  = max(Li * wr, 1.1 * U)
-              let rx  = x0 + amp * sin(fr * time + ph) + dr * time - cam * 0.45
-              let px  = rx - floor(rx / pet_wrap) * pet_wrap - 20.0 * U
-              let py  = yy - n * pet_cyc - 12.0 * U
-              let rot = rot0 + rs * time + 0.8 * sin(fr * time + ph)
-              LensPetal(px, py, rot, Li, wi, petal_mid)
-            }
+          if L > 1.0 * U {
+            let Li  = max(L, 3.0 * U)
+            let wi  = max(Li * wr, 1.1 * U)
+            let rx  = x0 + amp * sin(fr * time + ph) + dr * time - cam * 0.45
+            let px  = rx - floor(rx / pet_wrap) * pet_wrap - 20.0 * U
+            let py  = yy - n * pet_cyc - 12.0 * U
+            let rot = rot0 + rs * time + 0.8 * sin(fr * time + ph)
+            LensPetal(px, py, rot, Li, wi, petal_mid)
           }
         }
       }
@@ -284,7 +287,7 @@ shot "bad_apple_mv" (228.0s) {
   }
 
   // ---- Near petals
-  layer near_petals(blur: 1.3 * U) {
+  layer near_petals(blur: 1.05 * U) {
     for i in 0..NPET {
       if hash(i, 900) >= 0.80 {
         let spd  = 1.9
@@ -322,9 +325,9 @@ shot "bad_apple_mv" (228.0s) {
   }
 
   post {
-    bloom(0.62, 0.90)
+    bloom(0.62, 1.0)
     vignette(0.55, 2.2)
     contrast(0.35)
-    grain(0.055, seed: frame)
+    grain(0.085, seed: frame)
   }
 }

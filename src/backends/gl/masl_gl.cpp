@@ -883,21 +883,27 @@ void main() {
     if (uMode == 1) {
         float minDist = eval_edge_dist(vUV, px, center.a, 4.0 * U, 6, 24.0 * U, true);
 
-        // Multi-scale smoothed directional normal so rim light wraps organically
-        vec2 grad = vec2(0.0);
-        float weights[3] = float[3](0.50, 0.32, 0.18);
-        float steps[3]   = float[3](2.0 * U, 5.0 * U, 10.0 * U);
-        for (int s = 0; s < 3; ++s) {
-            float st = steps[s];
-            float ax1 = texture(uTex, clamp(vUV + vec2(st * px.x, 0.0), 0.0, 1.0)).a;
-            float ax0 = texture(uTex, clamp(vUV - vec2(st * px.x, 0.0), 0.0, 1.0)).a;
-            float ay1 = texture(uTex, clamp(vUV + vec2(0.0, st * px.y), 0.0, 1.0)).a;
-            float ay0 = texture(uTex, clamp(vUV - vec2(0.0, st * px.y), 0.0, 1.0)).a;
-            grad += vec2(ax1 - ax0, ay0 - ay1) * weights[s];
+        // 5x5 Gaussian-derivative kernel (sigma ~ 3.0*U), matching np.gradient(gf(tree, 3*U))
+        float gx = 0.0;
+        float gy = 0.0;
+        float gw[5] = float[5](0.60653, 0.88250, 1.00000, 0.88250, 0.60653);
+        float kStep = 1.5 * U;
+        for (int iy = -2; iy <= 2; ++iy) {
+            float wy = gw[iy + 2];
+            for (int ix = -2; ix <= 2; ++ix) {
+                float wx = gw[ix + 2];
+                vec2 suv = clamp(vUV + vec2(float(ix), float(iy)) * kStep * px, 0.0, 1.0);
+                float sa = texture(uTex, suv).a;
+                gx += sa * (float(ix) * wx) * wy;
+                gy += sa * (-float(iy) * wy) * wx;
+            }
         }
 
-        float lit = clamp(-(grad.x * 0.85 + grad.y * -0.55) * 1.25, 0.0, 1.0);
-        float tex = (vnoise2s(vUV * uResolution / (1.8 * U)) - 0.5) * 2.0;
+        // Normalized to ~99th percentile so narrow branches don't blow out to 1.0
+        float lit = clamp(-(gx * 0.85 + gy * -0.55) / 6.2, 0.0, 1.0);
+        float n1 = vnoise2s(vUV * uResolution / (1.8 * U));
+        float n2 = vnoise2s(vUV * uResolution / (3.4 * U) + vec2(19.3, 7.1));
+        float tex = ((n1 * 0.65 + n2 * 0.35) - 0.5) * 4.5;
         float shade = (0.42 + 0.34 * exp(-minDist / (9.0 * U)) +
                        0.60 * lit * exp(-minDist / (16.0 * U))) * (1.0 + 0.10 * tex);
         shade = clamp(shade, 0.0, 1.0);
@@ -1683,8 +1689,11 @@ void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
         if (P.op == PostOpType::Bloom) {
             const float U = std::max(float(height_) / 480.0f, 1.0f);
             const float rad_scale = (P.params[2] > 0.0f) ? P.params[2] : 1.0f;
-            const float bloom_sigma = std::clamp(3.2f * U * rad_scale, 1.0f, 18.0f);
+            const float inten = (P.params[1] > 0.0f) ? P.params[1] : 1.0f;
+            const float tight_sigma = std::clamp(1.25f * U * rad_scale, 0.8f, 8.0f);
+            const float wide_sigma  = std::clamp(3.80f * U * rad_scale, 1.5f, 18.0f);
 
+            // Bright-pass extract into quarter-res bloom_a
             glViewport(0, 0, bloom_w_, bloom_h_);
             glBindFramebuffer(GL_FRAMEBUFFER, bloom_a_fbo_);
             glUseProgram(post_prog_);
@@ -1693,15 +1702,16 @@ void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
             glUniform2f(post_u_.uResolution, float(bloom_w_), float(bloom_h_));
             glUniform1i(post_u_.uOp, static_cast<int>(PostOpType::Bloom));
             glUniform1i(post_u_.uFlipY, 0);
-            glUniform4f(post_u_.uParams, P.params[0], P.params[1], -1.0f, 0.0f);
+            glUniform4f(post_u_.uParams, P.params[0], inten, -1.0f, 0.0f);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
+            // Scale 1: tight 5*U-equivalent glow
             glUseProgram(blur_prog_);
             glBindFramebuffer(GL_FRAMEBUFFER, bloom_b_fbo_);
             glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, bloom_a_tex_);
             glUniform1i(blur_u_.uTex, 0);
             glUniform2f(blur_u_.uDir, 1.0f / float(bloom_w_), 0.0f);
-            glUniform1f(blur_u_.uSigma, bloom_sigma);
+            glUniform1f(blur_u_.uSigma, tight_sigma);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
             glBindFramebuffer(GL_FRAMEBUFFER, bloom_a_fbo_);
@@ -1719,9 +1729,38 @@ void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
             glUniform2f(post_u_.uResolution, float(width_), float(height_));
             glUniform1i(post_u_.uOp, static_cast<int>(PostOpType::Bloom));
             glUniform1i(post_u_.uFlipY, 0);
-            glUniform4f(post_u_.uParams, P.params[0], P.params[1], 1.0f, 0.0f);
+            glUniform4f(post_u_.uParams, P.params[0], inten * 0.55f, 1.0f, 0.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            std::swap(dst_fbo, ping_fbo_);
+            std::swap(dst_tex, ping_tex_);
+
+            // Scale 2: wide 16*U-equivalent glow
+            glViewport(0, 0, bloom_w_, bloom_h_);
+            glUseProgram(blur_prog_);
+            glBindFramebuffer(GL_FRAMEBUFFER, bloom_b_fbo_);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, bloom_a_tex_);
+            glUniform1i(blur_u_.uTex, 0);
+            glUniform2f(blur_u_.uDir, 1.0f / float(bloom_w_), 0.0f);
+            glUniform1f(blur_u_.uSigma, wide_sigma);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
+            glBindFramebuffer(GL_FRAMEBUFFER, bloom_a_fbo_);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, bloom_b_tex_);
+            glUniform2f(blur_u_.uDir, 0.0f, 1.0f / float(bloom_h_));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+            glViewport(0, 0, width_, height_);
+            glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+            glUseProgram(post_prog_);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, dst_tex);
+            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, bloom_a_tex_);
+            glUniform1i(post_u_.uTex, 0);
+            glUniform1i(post_u_.uBloomTex, 1);
+            glUniform2f(post_u_.uResolution, float(width_), float(height_));
+            glUniform1i(post_u_.uOp, static_cast<int>(PostOpType::Bloom));
+            glUniform1i(post_u_.uFlipY, 0);
+            glUniform4f(post_u_.uParams, P.params[0], inten * 0.45f, 1.0f, 0.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             std::swap(dst_fbo, ping_fbo_);
             std::swap(dst_tex, ping_tex_);
             continue;
