@@ -18,6 +18,7 @@ struct masl_engine {
     masl::FramePacket                            packet{};
     std::string                                  last_error;
     std::unordered_map<std::string, std::string> cli_vars;
+    std::string                                  loaded_font_path;
     bool                                         hud_active = false;
 
     explicit masl_engine(size_t arena_bytes)
@@ -75,11 +76,25 @@ bool masl_compile_with_path(masl_engine_t* engine,
                             const char* file_path) {
     if (!engine || !source) return false;
     engine->last_error.clear();
-    return masl::compile_masl(std::string_view(source, length),
-                              engine->program,
-                              engine->last_error,
-                              file_path ? std::string_view(file_path) : std::string_view{},
-                              &engine->cli_vars);
+    if (!masl::compile_masl(std::string_view(source, length),
+                            engine->program,
+                            engine->last_error,
+                            file_path ? std::string_view(file_path) : std::string_view{},
+                            &engine->cli_vars)) {
+        return false;
+    }
+    if (engine->program.font_path != engine->loaded_font_path) {
+        if (!engine->program.font_path.empty()) {
+            if (!masl::build_font_atlas_from_file(engine->program.font_path, engine->font_atlas)) {
+                engine->last_error = "Failed to load font file: " + engine->program.font_path;
+                return false;
+            }
+        } else {
+            masl::build_default_font_atlas(engine->font_atlas);
+        }
+        engine->loaded_font_path = engine->program.font_path;
+    }
+    return true;
 }
 
 const char* masl_get_error(const masl_engine_t* engine) {

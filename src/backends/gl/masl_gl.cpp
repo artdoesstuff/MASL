@@ -12,9 +12,125 @@
   #define GL_SILENCE_DEPRECATION
   #include <OpenGL/gl3.h>
 #elif defined(__linux__)
-  #define GL_GLEXT_PROTOTYPES
   #include <GL/gl.h>
   #include <GL/glext.h>
+  #include <dlfcn.h>
+  #include <cstddef>
+
+  #define MASL_LINUX_GL_FUNCS(X) \
+    X(void, glGenVertexArrays, (GLsizei n, GLuint* arrays)) \
+    X(void, glDeleteVertexArrays, (GLsizei n, const GLuint* arrays)) \
+    X(void, glBindVertexArray, (GLuint array)) \
+    X(void, glGenBuffers, (GLsizei n, GLuint* buffers)) \
+    X(void, glDeleteBuffers, (GLsizei n, const GLuint* buffers)) \
+    X(void, glBindBuffer, (GLenum target, GLuint buffer)) \
+    X(void, glBufferData, (GLenum target, GLsizeiptr size, const void* data, GLenum usage)) \
+    X(void, glTexBuffer, (GLenum target, GLenum internalformat, GLuint buffer)) \
+    X(GLuint, glCreateShader, (GLenum type)) \
+    X(void, glShaderSource, (GLuint shader, GLsizei count, const GLchar* const* str, const GLint* len)) \
+    X(void, glCompileShader, (GLuint shader)) \
+    X(void, glGetShaderiv, (GLuint shader, GLenum pname, GLint* params)) \
+    X(void, glGetShaderInfoLog, (GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* infoLog)) \
+    X(void, glDeleteShader, (GLuint shader)) \
+    X(GLuint, glCreateProgram, (void)) \
+    X(void, glAttachShader, (GLuint program, GLuint shader)) \
+    X(void, glLinkProgram, (GLuint program)) \
+    X(void, glGetProgramiv, (GLuint program, GLenum pname, GLint* params)) \
+    X(void, glGetProgramInfoLog, (GLuint program, GLsizei bufSize, GLsizei* length, GLchar* infoLog)) \
+    X(void, glUseProgram, (GLuint program)) \
+    X(void, glDeleteProgram, (GLuint program)) \
+    X(GLint, glGetUniformLocation, (GLuint program, const GLchar* name)) \
+    X(void, glUniform1i, (GLint loc, GLint v0)) \
+    X(void, glUniform1f, (GLint loc, GLfloat v0)) \
+    X(void, glUniform2f, (GLint loc, GLfloat v0, GLfloat v1)) \
+    X(void, glUniform4f, (GLint loc, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3)) \
+    X(void, glUniform4fv, (GLint loc, GLsizei count, const GLfloat* value)) \
+    X(void, glGenFramebuffers, (GLsizei n, GLuint* framebuffers)) \
+    X(void, glDeleteFramebuffers, (GLsizei n, const GLuint* framebuffers)) \
+    X(void, glBindFramebuffer, (GLenum target, GLuint framebuffer)) \
+    X(void, glFramebufferTexture2D, (GLenum target, GLenum att, GLenum textarget, GLuint tex, GLint level)) \
+    X(void, glBlitFramebuffer, (GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter)) \
+    X(void, glActiveTexture, (GLenum texture)) \
+    X(void, glBlendFuncSeparate, (GLenum sRGB, GLenum dRGB, GLenum sA, GLenum dA)) \
+    X(void, glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei instancecount)) \
+    X(void, glGenerateMipmap, (GLenum target))
+
+  namespace masl_gl_loader {
+    #define DECL_LGL(ret, name, args) typedef ret (*PFN_##name) args; static PFN_##name p_##name = nullptr;
+    MASL_LINUX_GL_FUNCS(DECL_LGL)
+    #undef DECL_LGL
+
+    static void* get_proc(const char* name) {
+        using PfnGetProcGlx = void* (*)(const unsigned char*);
+        using PfnGetProcEgl = void* (*)(const char*);
+        static PfnGetProcGlx p_glx = nullptr;
+        static PfnGetProcEgl p_egl = nullptr;
+        static bool probed = false;
+        if (!probed) {
+            probed = true;
+            void* lib_gl = dlopen("libGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+            if (!lib_gl) lib_gl = dlopen("libGL.so", RTLD_LAZY | RTLD_LOCAL);
+            if (lib_gl) {
+                p_glx = reinterpret_cast<PfnGetProcGlx>(dlsym(lib_gl, "glXGetProcAddressARB"));
+                if (!p_glx) p_glx = reinterpret_cast<PfnGetProcGlx>(dlsym(lib_gl, "glXGetProcAddress"));
+            }
+            void* lib_egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+            if (!lib_egl) lib_egl = dlopen("libEGL.so", RTLD_LAZY | RTLD_LOCAL);
+            if (lib_egl) {
+                p_egl = reinterpret_cast<PfnGetProcEgl>(dlsym(lib_egl, "eglGetProcAddress"));
+            }
+        }
+        void* fn = nullptr;
+        if (p_glx) fn = p_glx(reinterpret_cast<const unsigned char*>(name));
+        if (!fn && p_egl) fn = p_egl(name);
+        if (!fn) fn = dlsym(RTLD_DEFAULT, name);
+        return fn;
+    }
+
+    static void load() {
+        if (p_glCreateProgram) return;
+        #define LOAD_LGL(ret, name, args) p_##name = reinterpret_cast<PFN_##name>(get_proc(#name));
+        MASL_LINUX_GL_FUNCS(LOAD_LGL)
+        #undef LOAD_LGL
+    }
+  } // namespace masl_gl_loader
+
+  #define glGenVertexArrays     masl_gl_loader::p_glGenVertexArrays
+  #define glDeleteVertexArrays  masl_gl_loader::p_glDeleteVertexArrays
+  #define glBindVertexArray     masl_gl_loader::p_glBindVertexArray
+  #define glGenBuffers          masl_gl_loader::p_glGenBuffers
+  #define glDeleteBuffers       masl_gl_loader::p_glDeleteBuffers
+  #define glBindBuffer          masl_gl_loader::p_glBindBuffer
+  #define glBufferData          masl_gl_loader::p_glBufferData
+  #define glTexBuffer           masl_gl_loader::p_glTexBuffer
+  #define glCreateShader        masl_gl_loader::p_glCreateShader
+  #define glShaderSource        masl_gl_loader::p_glShaderSource
+  #define glCompileShader       masl_gl_loader::p_glCompileShader
+  #define glGetShaderiv         masl_gl_loader::p_glGetShaderiv
+  #define glGetShaderInfoLog    masl_gl_loader::p_glGetShaderInfoLog
+  #define glDeleteShader        masl_gl_loader::p_glDeleteShader
+  #define glCreateProgram       masl_gl_loader::p_glCreateProgram
+  #define glAttachShader        masl_gl_loader::p_glAttachShader
+  #define glLinkProgram         masl_gl_loader::p_glLinkProgram
+  #define glGetProgramiv        masl_gl_loader::p_glGetProgramiv
+  #define glGetProgramInfoLog   masl_gl_loader::p_glGetProgramInfoLog
+  #define glUseProgram          masl_gl_loader::p_glUseProgram
+  #define glDeleteProgram       masl_gl_loader::p_glDeleteProgram
+  #define glGetUniformLocation  masl_gl_loader::p_glGetUniformLocation
+  #define glUniform1i           masl_gl_loader::p_glUniform1i
+  #define glUniform1f           masl_gl_loader::p_glUniform1f
+  #define glUniform2f           masl_gl_loader::p_glUniform2f
+  #define glUniform4f           masl_gl_loader::p_glUniform4f
+  #define glUniform4fv          masl_gl_loader::p_glUniform4fv
+  #define glGenFramebuffers     masl_gl_loader::p_glGenFramebuffers
+  #define glDeleteFramebuffers  masl_gl_loader::p_glDeleteFramebuffers
+  #define glBindFramebuffer     masl_gl_loader::p_glBindFramebuffer
+  #define glFramebufferTexture2D masl_gl_loader::p_glFramebufferTexture2D
+  #define glBlitFramebuffer     masl_gl_loader::p_glBlitFramebuffer
+  #define glActiveTexture       masl_gl_loader::p_glActiveTexture
+  #define glBlendFuncSeparate   masl_gl_loader::p_glBlendFuncSeparate
+  #define glDrawArraysInstanced masl_gl_loader::p_glDrawArraysInstanced
+  #define glGenerateMipmap      masl_gl_loader::p_glGenerateMipmap
 #elif defined(_WIN32)
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
@@ -1014,6 +1130,8 @@ OpenGLRenderer::OpenGLRenderer(uint32_t width, uint32_t height)
     : width_(width), height_(height) {
 #if defined(_WIN32)
     masl_load_win32_gl();
+#elif defined(__linux__)
+    masl_gl_loader::load();
 #endif
 
     glGenVertexArrays(1, &empty_vao_);

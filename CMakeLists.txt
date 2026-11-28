@@ -23,7 +23,7 @@ set(MINIAUDIO_NO_EXTRA_NODES ON  CACHE BOOL "" FORCE)
 FetchContent_Declare(
     miniaudio
     GIT_REPOSITORY https://github.com/mackron/miniaudio.git
-    GIT_TAG master
+    GIT_TAG 0.11.26
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(miniaudio)

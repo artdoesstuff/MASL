@@ -415,6 +415,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::ABS: { push(std::fabs(pop())); break; }
             case OpCode::SIN: { push(std::sin(pop())); break; }
             case OpCode::COS: { push(std::cos(pop())); break; }
+            case OpCode::TAN: { push(std::tan(pop())); break; }
+            case OpCode::ATAN2: { float x = pop(), y = pop(); push(std::atan2(y, x)); break; }
+            case OpCode::LERP: { float t = pop(), b = pop(), a = pop(); push(a + (b - a) * t); break; }
             case OpCode::SQRT: { float v = pop(); push(v > 0.0f ? std::sqrt(v) : 0.0f); break; }
             case OpCode::POW:  { float b = pop(), a = pop(); push(std::pow(std::max(a, 0.0f), b)); break; }
             case OpCode::EXP:  { push(std::exp(std::clamp(pop(), -30.0f, 30.0f))); break; }
@@ -1058,15 +1061,27 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::PATH_CUBIC_TO: {
                 float y = pop(), x = pop(), c2y = pop(), c2x = pop(), c1y = pop(), c1x = pop();
                 if (pb.active && pb.has_point) {
-                    float p0x = pb.cur_x, p0y = pb.cur_y;
-                    float q1x = p0x + 0.75f * (c1x - p0x);
-                    float q1y = p0y + 0.75f * (c1y - p0y);
-                    float q2x = x   + 0.75f * (c2x - x);
-                    float q2y = y   + 0.75f * (c2y - y);
-                    float mx  = 0.5f * (q1x + q2x);
-                    float my  = 0.5f * (q1y + q2y);
-                    pb.add_quad(segs, seg_count, max_segs, q1x, q1y, mx, my);
-                    pb.add_quad(segs, seg_count, max_segs, q2x, q2y, x, y);
+                    const float p0x = pb.cur_x, p0y = pb.cur_y;
+                    const float m01x = 0.5f * (p0x + c1x), m01y = 0.5f * (p0y + c1y);
+                    const float m12x = 0.5f * (c1x + c2x), m12y = 0.5f * (c1y + c2y);
+                    const float m23x = 0.5f * (c2x + x),   m23y = 0.5f * (c2y + y);
+                    const float qLx  = 0.5f * (m01x + m12x), qLy = 0.5f * (m01y + m12y);
+                    const float qRx  = 0.5f * (m12x + m23x), qRy = 0.5f * (m12y + m23y);
+                    const float midx = 0.5f * (qLx + qRx),   midy = 0.5f * (qLy + qRy);
+
+                    auto emit_half_cubic = [&](float ax, float ay, float b1x, float b1y,
+                                               float b2x, float b2y, float dx, float dy) {
+                        const float qa1x = ax + 0.75f * (b1x - ax);
+                        const float qa1y = ay + 0.75f * (b1y - ay);
+                        const float qa2x = dx + 0.75f * (b2x - dx);
+                        const float qa2y = dy + 0.75f * (b2y - dy);
+                        const float qmx  = 0.5f * (qa1x + qa2x);
+                        const float qmy  = 0.5f * (qa1y + qa2y);
+                        pb.add_quad(segs, seg_count, max_segs, qa1x, qa1y, qmx, qmy);
+                        pb.add_quad(segs, seg_count, max_segs, qa2x, qa2y, dx, dy);
+                    };
+                    emit_half_cubic(p0x, p0y, m01x, m01y, qLx, qLy, midx, midy);
+                    emit_half_cubic(midx, midy, qRx, qRy, m23x, m23y, x, y);
                 }
                 break;
             }
@@ -1174,16 +1189,15 @@ void emit_text_glyph_cmds(const FontAtlas& font,
     const float total_w    = font.measure_text(text, size);
     float       cursor_x   = x - total_w * align;
     const float baseline_y = y + font.ascent * size;
-    unsigned char prev = 0;
+    uint32_t    prev_cp    = 0;
+    size_t      i          = 0;
 
-    for (unsigned char ch : text) {
-        if (ch < FontAtlas::FIRST_CHAR || ch >= FontAtlas::FIRST_CHAR + FontAtlas::CHAR_COUNT) {
-            ch = '?';
+    while (i < text.size()) {
+        const uint32_t cp = next_utf8_cp(text, i);
+        if (prev_cp != 0) {
+            cursor_x += font.get_kerning(prev_cp, cp, size);
         }
-        if (prev != 0) {
-            cursor_x += font.get_kerning(prev, ch, size);
-        }
-        const GlyphMetric& g = font.glyphs[ch - FontAtlas::FIRST_CHAR];
+        const GlyphMetric& g = font.lookup_glyph(cp);
         if (g.visible && cmd_count < max_cmds) {
             DrawCmd& c = cmds[cmd_count++];
             std::memset(&c, 0, sizeof(DrawCmd));
@@ -1201,7 +1215,7 @@ void emit_text_glyph_cmds(const FontAtlas& font,
             c.params[3]  = g.v1;
         }
         cursor_x += g.xadvance * size;
-        prev = ch;
+        prev_cp = cp;
     }
 }
 

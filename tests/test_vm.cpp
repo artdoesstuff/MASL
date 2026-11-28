@@ -174,7 +174,59 @@ shot "s" (1.0s) { fill(#12345) }
         masl_destroy(small_eng);
     }
 
+    // 10. Test break/continue (with group transform safety), tan/atan2/lerp, and 4-quad cubic_to
+    {
+        const char* flow_src = R"MASL(
+canvas 320x180 @ 10fps
+shot "flow" (1.0s) {
+  let sum = 0
+  for i in 0..10 {
+    group {
+      translate(10, 0)
+      if i == 1 { continue }
+      if i == 4 { break }
+      sum = sum + 1
+    }
+  }
+  // sum should be 3 (i=0,2,3); xform stack must be balanced back to identity
+  rect(sum * 10, lerp(10, 30, 0.5) + tan(0) + atan2(0, 1), 12, 12, fill: #FFF)
+  path(stroke: #F00, width: 2) {
+    move_to(0, 0)
+    cubic_to(30, 100, 70, -100, 100, 0)
+  }
+}
+)MASL";
+        assert(masl_compile(eng, flow_src, std::strlen(flow_src)));
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
+        assert(pkt && pkt->command_count == 2);
+        assert(std::fabs(pkt->commands[0].geom[0] - 30.0f) < 1e-4f);
+        assert(std::fabs(pkt->commands[0].geom[1] - 20.0f) < 1e-4f);
+        assert(std::fabs(pkt->commands[0].xform[4]) < 1e-4f);
+        assert(pkt->path_seg_count == 4);
+    }
+
+    // 11. Test UTF-8 decoding in text/captions (em-dash counts as 1 codepoint, not 3 bytes)
+    {
+        const char* utf8_src = "canvas 320x180 @ 10fps\nshot \"u\" (1.0s) { text(\"A\xE2\x80\x94B\", 10, 10, size: 20, color: #FFF) }\n";
+        assert(masl_compile(eng, utf8_src, std::strlen(utf8_src)));
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
+        assert(pkt && pkt->command_count == 3);
+    }
+
+    // 12. Test negative checks: missing font file, break outside loop, infinite loop guard
+    {
+        const char* bad_font = "canvas 320x180 @ 10fps\nfont \"nonexistent_font_xyz.ttf\"\nshot \"s\" (1.0s) {}\n";
+        assert(!masl_compile(eng, bad_font, std::strlen(bad_font)));
+
+        const char* bad_break = "canvas 320x180 @ 10fps\nshot \"s\" (1.0s) { break }\n";
+        assert(!masl_compile(eng, bad_break, std::strlen(bad_break)));
+
+        const char* inf_loop = "canvas 320x180 @ 10fps\nshot \"s\" (1.0s) { while 1 { let a = 1 } }\n";
+        assert(masl_compile(eng, inf_loop, std::strlen(inf_loop)));
+        assert(masl_eval_frame(eng, 0.0f) == nullptr);
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 9 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 12 VM/compiler regression tests passed.\n");
     return 0;
 }

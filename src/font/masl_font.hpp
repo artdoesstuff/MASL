@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -19,6 +21,50 @@ struct GlyphMetric {
     bool  visible  = false;
 };
 
+struct ExtraGlyph {
+    uint32_t    cp = 0;
+    GlyphMetric metric{};
+};
+
+inline uint32_t next_utf8_cp(std::string_view text, size_t& i) noexcept {
+    const unsigned char c0 = static_cast<unsigned char>(text[i]);
+    if (c0 < 0x80u) {
+        ++i;
+        return c0;
+    }
+    if ((c0 & 0xE0u) == 0xC0u && i + 1 < text.size()) {
+        const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+        if ((c1 & 0xC0u) == 0x80u) {
+            i += 2;
+            return (uint32_t(c0 & 0x1Fu) << 6) | uint32_t(c1 & 0x3Fu);
+        }
+    }
+    if ((c0 & 0xF0u) == 0xE0u && i + 2 < text.size()) {
+        const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+        const unsigned char c2 = static_cast<unsigned char>(text[i + 2]);
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+            i += 3;
+            return (uint32_t(c0 & 0x0Fu) << 12) |
+                   (uint32_t(c1 & 0x3Fu) << 6)  |
+                    uint32_t(c2 & 0x3Fu);
+        }
+    }
+    if ((c0 & 0xF8u) == 0xF0u && i + 3 < text.size()) {
+        const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+        const unsigned char c2 = static_cast<unsigned char>(text[i + 2]);
+        const unsigned char c3 = static_cast<unsigned char>(text[i + 3]);
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+            i += 4;
+            return (uint32_t(c0 & 0x07u) << 18) |
+                   (uint32_t(c1 & 0x3Fu) << 12) |
+                   (uint32_t(c2 & 0x3Fu) << 6)  |
+                    uint32_t(c3 & 0x3Fu);
+        }
+    }
+    ++i;
+    return '?';
+}
+
 struct FontAtlas {
     static constexpr uint32_t FIRST_CHAR = 32;
     static constexpr uint32_t CHAR_COUNT = 95;
@@ -27,20 +73,21 @@ struct FontAtlas {
     uint32_t height   = 0;
     uint64_t version  = 1;
     bool     is_sdf   = false;
-    float    ascent   = 0.85f;  // Normalized so (ascent - descent) == 1.0
+    float    ascent   = 0.85f;
     float    descent  = -0.15f;
     float    line_gap = 0.0f;
 
-    GlyphMetric          glyphs[CHAR_COUNT]{};
-    float                kerning[CHAR_COUNT * CHAR_COUNT]{};
-    std::vector<uint8_t> pixels;
+    GlyphMetric             glyphs[CHAR_COUNT]{};
+    float                   kerning[CHAR_COUNT * CHAR_COUNT]{};
+    std::vector<ExtraGlyph> extra_glyphs;
+    std::vector<uint8_t>    pixels;
 
-    float get_kerning(unsigned char prev_ch, unsigned char cur_ch, float size) const noexcept;
-    float measure_text(std::string_view text, float size) const noexcept;
+    const GlyphMetric& lookup_glyph(uint32_t cp) const noexcept;
+    float              get_kerning(uint32_t prev_cp, uint32_t cur_cp, float size) const noexcept;
+    float              measure_text(std::string_view text, float size) const noexcept;
 };
 
-// Discovers a standard system .ttf/.ttc (or MASL_FONT_PATH) and bakes an SDF atlas,
-// falling back to the embedded 8x8 bitmap atlas if no usable TrueType font is found.
 void build_default_font_atlas(FontAtlas& out_atlas);
+bool build_font_atlas_from_file(const std::string& path, FontAtlas& out_atlas);
 
 } // namespace masl

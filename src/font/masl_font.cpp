@@ -68,6 +68,20 @@ constexpr uint8_t kFallbackFont8x8[95][8] = {
     {0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00}
 };
 
+constexpr uint32_t kExtraPunctuation[] = {
+    0x2013u, // en-dash
+    0x2014u, // em-dash
+    0x2018u, // left single quote
+    0x2019u, // right single quote
+    0x201Cu, // left double quote
+    0x201Du, // right double quote
+    0x2022u, // bullet
+    0x2026u, // ellipsis
+    0x20ACu, // euro
+    0x2190u, // left arrow
+    0x2192u  // right arrow
+};
+
 std::string get_env_str(const char* name) {
 #if defined(_MSC_VER)
     char* buf = nullptr;
@@ -159,7 +173,6 @@ bool try_bake_ttf(const fs::path& font_path, FontAtlas& out_atlas) {
         return false;
     }
 
-    // Skip symbol/emoji fonts that lack basic Latin ASCII glyphs
     if (stbtt_FindGlyphIndex(&font, 'A') == 0 || stbtt_FindGlyphIndex(&font, '0') == 0) {
         return false;
     }
@@ -183,18 +196,16 @@ bool try_bake_ttf(const fs::path& font_path, FontAtlas& out_atlas) {
     out_atlas.ascent   = float(asc) * unit_scale;
     out_atlas.descent  = float(desc) * unit_scale;
     out_atlas.line_gap = float(lgap) * unit_scale;
+    out_atlas.extra_glyphs.clear();
     out_atlas.pixels.assign(size_t(ATLAS_W) * size_t(ATLAS_H), 0);
 
     uint32_t pen_x = GUTTER;
     uint32_t pen_y = GUTTER;
     uint32_t row_h = 0;
 
-    for (uint32_t i = 0; i < FontAtlas::CHAR_COUNT; ++i) {
-        const int cp = int(FontAtlas::FIRST_CHAR + i);
+    auto bake_glyph = [&](int cp, GlyphMetric& m) {
         int adv = 0, lsb = 0;
         stbtt_GetCodepointHMetrics(&font, cp, &adv, &lsb);
-
-        GlyphMetric& m = out_atlas.glyphs[i];
         m = GlyphMetric{};
         m.xadvance = float(adv) * unit_scale;
 
@@ -232,7 +243,29 @@ bool try_bake_ttf(const fs::path& font_path, FontAtlas& out_atlas) {
         if (bmp) {
             stbtt_FreeSDF(bmp, nullptr);
         }
+    };
+
+    for (uint32_t i = 0; i < FontAtlas::CHAR_COUNT; ++i) {
+        bake_glyph(int(FontAtlas::FIRST_CHAR + i), out_atlas.glyphs[i]);
     }
+
+    for (uint32_t cp = 160; cp <= 255; ++cp) {
+        if (stbtt_FindGlyphIndex(&font, int(cp)) == 0) continue;
+        ExtraGlyph eg{};
+        eg.cp = cp;
+        bake_glyph(int(cp), eg.metric);
+        out_atlas.extra_glyphs.push_back(eg);
+    }
+    for (uint32_t cp : kExtraPunctuation) {
+        if (stbtt_FindGlyphIndex(&font, int(cp)) == 0) continue;
+        ExtraGlyph eg{};
+        eg.cp = cp;
+        bake_glyph(int(cp), eg.metric);
+        out_atlas.extra_glyphs.push_back(eg);
+    }
+
+    std::sort(out_atlas.extra_glyphs.begin(), out_atlas.extra_glyphs.end(),
+              [](const ExtraGlyph& a, const ExtraGlyph& b) { return a.cp < b.cp; });
 
     for (uint32_t a = 0; a < FontAtlas::CHAR_COUNT; ++a) {
         for (uint32_t b = 0; b < FontAtlas::CHAR_COUNT; ++b) {
@@ -304,6 +337,7 @@ void build_fallback_font_atlas(FontAtlas& out_atlas) {
     out_atlas.ascent   = 0.85f;
     out_atlas.descent  = -0.15f;
     out_atlas.line_gap = 0.0f;
+    out_atlas.extra_glyphs.clear();
     out_atlas.pixels.assign(ATLAS_W * ATLAS_H, 0);
     std::fill(std::begin(out_atlas.kerning), std::end(out_atlas.kerning), 0.0f);
 
@@ -337,27 +371,42 @@ void build_fallback_font_atlas(FontAtlas& out_atlas) {
 
 } // namespace
 
-float FontAtlas::get_kerning(unsigned char prev_ch, unsigned char cur_ch, float size) const noexcept {
-    if (prev_ch < FIRST_CHAR || prev_ch >= FIRST_CHAR + CHAR_COUNT) return 0.0f;
-    if (cur_ch < FIRST_CHAR || cur_ch >= FIRST_CHAR + CHAR_COUNT)   return 0.0f;
-    const uint32_t a = prev_ch - FIRST_CHAR;
-    const uint32_t b = cur_ch - FIRST_CHAR;
+const GlyphMetric& FontAtlas::lookup_glyph(uint32_t cp) const noexcept {
+    if (cp >= FIRST_CHAR && cp < FIRST_CHAR + CHAR_COUNT) {
+        return glyphs[cp - FIRST_CHAR];
+    }
+    auto it = std::lower_bound(
+        extra_glyphs.begin(), extra_glyphs.end(), cp,
+        [](const ExtraGlyph& g, uint32_t key) { return g.cp < key; });
+    if (it != extra_glyphs.end() && it->cp == cp) {
+        return it->metric;
+    }
+    if (cp == 0x2013u || cp == 0x2014u) return glyphs['-' - FIRST_CHAR];
+    if (cp == 0x2018u || cp == 0x2019u) return glyphs['\'' - FIRST_CHAR];
+    if (cp == 0x201Cu || cp == 0x201Du) return glyphs['"' - FIRST_CHAR];
+    return glyphs['?' - FIRST_CHAR];
+}
+
+float FontAtlas::get_kerning(uint32_t prev_cp, uint32_t cur_cp, float size) const noexcept {
+    if (prev_cp < FIRST_CHAR || prev_cp >= FIRST_CHAR + CHAR_COUNT) return 0.0f;
+    if (cur_cp < FIRST_CHAR || cur_cp >= FIRST_CHAR + CHAR_COUNT)   return 0.0f;
+    const uint32_t a = prev_cp - FIRST_CHAR;
+    const uint32_t b = cur_cp - FIRST_CHAR;
     return kerning[a * CHAR_COUNT + b] * size;
 }
 
 float FontAtlas::measure_text(std::string_view text, float size) const noexcept {
     if (text.empty() || size <= 0.0f) return 0.0f;
     float total = 0.0f;
-    unsigned char prev = 0;
-    for (unsigned char ch : text) {
-        if (ch < FIRST_CHAR || ch >= FIRST_CHAR + CHAR_COUNT) {
-            ch = '?';
+    uint32_t prev_cp = 0;
+    size_t i = 0;
+    while (i < text.size()) {
+        const uint32_t cp = next_utf8_cp(text, i);
+        if (prev_cp != 0) {
+            total += get_kerning(prev_cp, cp, size);
         }
-        if (prev != 0) {
-            total += get_kerning(prev, ch, size);
-        }
-        total += glyphs[ch - FIRST_CHAR].xadvance * size;
-        prev = ch;
+        total += lookup_glyph(cp).xadvance * size;
+        prev_cp = cp;
     }
     return total;
 }
@@ -376,6 +425,16 @@ void build_default_font_atlas(FontAtlas& out_atlas) {
     }
     build_fallback_font_atlas(out_atlas);
     out_atlas.version = next_ver;
+}
+
+bool build_font_atlas_from_file(const std::string& path, FontAtlas& out_atlas) {
+    if (path.empty()) return false;
+    const uint64_t next_ver = out_atlas.version + 1;
+    if (try_bake_ttf(fs::path(path), out_atlas)) {
+        out_atlas.version = next_ver;
+        return true;
+    }
+    return false;
 }
 
 } // namespace masl

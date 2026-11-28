@@ -25,28 +25,9 @@ bool analyze_audio_file(const std::string& file_path,
         return false;
     }
 
-    std::vector<float> mono_pcm;
-    constexpr ma_uint64 CHUNK_FRAMES = 16384;
-    std::vector<float> chunk(CHUNK_FRAMES);
-
-    for (;;) {
-        ma_uint64 frames_read = 0;
-        res = ma_decoder_read_pcm_frames(&decoder, chunk.data(), CHUNK_FRAMES, &frames_read);
-        if (frames_read > 0) {
-            mono_pcm.insert(mono_pcm.end(),
-                            chunk.data(),
-                            chunk.data() + static_cast<size_t>(frames_read));
-        }
-        if (res != MA_SUCCESS || frames_read == 0) {
-            break;
-        }
-    }
-    ma_decoder_uninit(&decoder);
-
-    out_track.file_path    = file_path;
-    out_track.offset_sec   = offset_sec;
-    out_track.fps          = (fps > 0.0f) ? fps : 60.0f;
-    out_track.duration_sec = float(mono_pcm.size()) / float(SAMPLE_RATE);
+    out_track.file_path  = file_path;
+    out_track.offset_sec = offset_sec;
+    out_track.fps        = (fps > 0.0f) ? fps : 60.0f;
 
     const float total_dur = std::max(timeline_duration_sec, 1.0f);
     const uint32_t frame_count = std::max<uint32_t>(
@@ -55,63 +36,76 @@ bool analyze_audio_file(const std::string& file_path,
     out_track.level_env.assign(frame_count, 0.0f);
     out_track.bass_env.assign(frame_count, 0.0f);
 
-    if (mono_pcm.empty()) {
-        return true;
-    }
+    std::vector<double>   sum_sq_lvl(frame_count, 0.0);
+    std::vector<double>   sum_sq_bass(frame_count, 0.0);
+    std::vector<uint32_t> bucket_counts(frame_count, 0u);
 
-    // Cascaded 2-pole low-pass filter (~150 Hz) to isolate kick/sub-bass energy
-    std::vector<float> bass_pcm(mono_pcm.size());
+    // Streaming 2-pole low-pass filter (~150 Hz) + per-frame RMS accumulation
     const float dt    = 1.0f / float(SAMPLE_RATE);
     const float rc    = 1.0f / (2.0f * PI * 150.0f);
     const float alpha = dt / (rc + dt);
+    const float win_half_sec = std::max(0.5f / out_track.fps, 0.02f);
+
     float lp1 = 0.0f;
     float lp2 = 0.0f;
-    for (size_t i = 0; i < mono_pcm.size(); ++i) {
-        lp1 += alpha * (mono_pcm[i] - lp1);
-        lp2 += alpha * (lp1 - lp2);
-        bass_pcm[i] = lp2;
+    uint64_t total_samples = 0;
+
+    constexpr ma_uint64 CHUNK_FRAMES = 16384;
+    std::vector<float> chunk(CHUNK_FRAMES);
+
+    for (;;) {
+        ma_uint64 frames_read = 0;
+        res = ma_decoder_read_pcm_frames(&decoder, chunk.data(), CHUNK_FRAMES, &frames_read);
+        if (frames_read > 0) {
+            for (ma_uint64 i = 0; i < frames_read; ++i) {
+                const float s = chunk[size_t(i)];
+                lp1 += alpha * (s - lp1);
+                lp2 += alpha * (lp1 - lp2);
+                const float b = lp2;
+
+                const float t = float(total_samples + i) / float(SAMPLE_RATE);
+                const float raw_f0 = (t - win_half_sec - offset_sec) * out_track.fps - 0.5f;
+                const float raw_f1 = (t + win_half_sec - offset_sec) * out_track.fps - 0.5f;
+                const int64_t f0 = std::max<int64_t>(0, static_cast<int64_t>(std::ceil(raw_f0)));
+                const int64_t f1 = std::min<int64_t>(int64_t(frame_count) - 1,
+                                                     static_cast<int64_t>(std::floor(raw_f1)));
+                if (f0 <= f1) {
+                    const double s2 = double(s) * double(s);
+                    const double b2 = double(b) * double(b);
+                    for (int64_t f = f0; f <= f1; ++f) {
+                        const size_t idx = static_cast<size_t>(f);
+                        sum_sq_lvl[idx]  += s2;
+                        sum_sq_bass[idx] += b2;
+                        ++bucket_counts[idx];
+                    }
+                }
+            }
+            total_samples += frames_read;
+        }
+        if (res != MA_SUCCESS || frames_read == 0) {
+            break;
+        }
+    }
+    ma_decoder_uninit(&decoder);
+
+    out_track.duration_sec = float(total_samples) / float(SAMPLE_RATE);
+    if (total_samples == 0) {
+        return true;
     }
 
-    const float win_half_sec = std::max(0.5f / out_track.fps, 0.02f);
     float peak_level = 0.02f;
     float peak_bass  = 0.01f;
-
     for (uint32_t f = 0; f < frame_count; ++f) {
-        const float center_t = (float(f) + 0.5f) / out_track.fps + offset_sec;
-        const float t0 = center_t - win_half_sec;
-        const float t1 = center_t + win_half_sec;
-
-        if (t1 <= 0.0f || t0 >= out_track.duration_sec) {
-            continue;
-        }
-
-        const int64_t raw_i0 = static_cast<int64_t>(std::floor(t0 * float(SAMPLE_RATE)));
-        const int64_t raw_i1 = static_cast<int64_t>(std::ceil(t1 * float(SAMPLE_RATE)));
-        const size_t  i0 = static_cast<size_t>(std::clamp<int64_t>(raw_i0, 0, int64_t(mono_pcm.size())));
-        const size_t  i1 = static_cast<size_t>(std::clamp<int64_t>(raw_i1, 0, int64_t(mono_pcm.size())));
-        if (i1 <= i0) {
-            continue;
-        }
-
-        double sum_sq_lvl  = 0.0;
-        double sum_sq_bass = 0.0;
-        for (size_t i = i0; i < i1; ++i) {
-            const double s = double(mono_pcm[i]);
-            const double b = double(bass_pcm[i]);
-            sum_sq_lvl  += s * s;
-            sum_sq_bass += b * b;
-        }
-        const double inv_n = 1.0 / double(i1 - i0);
-        const float rms_lvl  = static_cast<float>(std::sqrt(sum_sq_lvl * inv_n));
-        const float rms_bass = static_cast<float>(std::sqrt(sum_sq_bass * inv_n));
-
+        if (bucket_counts[f] == 0) continue;
+        const double inv_n   = 1.0 / double(bucket_counts[f]);
+        const float rms_lvl  = static_cast<float>(std::sqrt(sum_sq_lvl[f]  * inv_n));
+        const float rms_bass = static_cast<float>(std::sqrt(sum_sq_bass[f] * inv_n));
         out_track.level_env[f] = rms_lvl;
         out_track.bass_env[f]  = rms_bass;
         peak_level = std::max(peak_level, rms_lvl);
         peak_bass  = std::max(peak_bass, rms_bass);
     }
 
-    // Normalize to [0..1] and apply a gentle envelope follower for smooth motion
     float env_lvl  = 0.0f;
     float env_bass = 0.0f;
     for (uint32_t f = 0; f < frame_count; ++f) {

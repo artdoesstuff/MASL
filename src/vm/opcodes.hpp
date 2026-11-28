@@ -23,7 +23,7 @@ enum class OpCode : uint8_t {
 
     // Arithmetic & Math
     ADD, SUB, MUL, DIV, MOD,
-    NEG, ABS, SIN, COS, SQRT, POW, EXP, MIN, MAX, CLAMP, FLOOR, SMOOTHSTEP, HASH2,
+    NEG, ABS, SIN, COS, TAN, ATAN2, LERP, SQRT, POW, EXP, MIN, MAX, CLAMP, FLOOR, SMOOTHSTEP, HASH2,
     NOISE2, NOISE3, RAND1,
     PACK_RGBA, SCALE_ALPHA, MIX_COLOR,
 
@@ -171,6 +171,7 @@ struct CompiledProgram {
     std::vector<RigDef>             rigs;
     std::vector<ShotDef>            shots;
     std::vector<std::string>        imported_files;
+    std::string                     font_path;
     AudioTrackDef                   audio;
 
     float total_duration() const noexcept {

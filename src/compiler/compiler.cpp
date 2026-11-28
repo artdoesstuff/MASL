@@ -29,9 +29,9 @@ enum class TokKind {
     Plus, Minus, Star, Slash, Percent,
     Eq, EqEq, BangEq, Lt, Le, Gt, Ge,
     Bang, AmpAmp, PipePipe,
-    KwCanvas, KwPalette, KwAssets, KwImport, KwAudio, KwVar, KwRig, KwShot, KwTransition, KwCamera,
+    KwCanvas, KwPalette, KwAssets, KwImport, KwAudio, KwFont, KwVar, KwRig, KwShot, KwTransition, KwCamera,
     KwLayer, KwClip, KwPost, KwCaption, KwPath, KwKeyframes,
-    KwLet, KwIf, KwElse, KwWhile, KwFor, KwIn, KwGroup,
+    KwLet, KwIf, KwElse, KwWhile, KwFor, KwIn, KwBreak, KwContinue, KwGroup,
     KwOver, KwEase
 };
 
@@ -272,6 +272,7 @@ private:
         if (id == "assets")     return TokKind::KwAssets;
         if (id == "import")     return TokKind::KwImport;
         if (id == "audio")      return TokKind::KwAudio;
+        if (id == "font")       return TokKind::KwFont;
         if (id == "var")        return TokKind::KwVar;
         if (id == "rig")        return TokKind::KwRig;
         if (id == "shot")       return TokKind::KwShot;
@@ -289,6 +290,8 @@ private:
         if (id == "while")      return TokKind::KwWhile;
         if (id == "for")        return TokKind::KwFor;
         if (id == "in")         return TokKind::KwIn;
+        if (id == "break")      return TokKind::KwBreak;
+        if (id == "continue")   return TokKind::KwContinue;
         if (id == "group")      return TokKind::KwGroup;
         if (id == "over")       return TokKind::KwOver;
         if (id == "ease")       return TokKind::KwEase;
@@ -474,6 +477,18 @@ private:
 
     std::unordered_map<std::string, uint32_t> palette_;
     std::unordered_map<std::string, uint32_t> assets_;
+    struct LoopContext {
+        bool                is_for        = false;
+        size_t              loop_start    = 0;
+        uint32_t            xform_depth   = 0;
+        uint32_t            barrier_depth = 0;
+        std::vector<size_t> break_jumps;
+        std::vector<size_t> continue_jumps;
+    };
+    std::vector<LoopContext> loop_stack_;
+    uint32_t                 xform_depth_   = 0;
+    uint32_t                 barrier_depth_ = 0;
+
     std::unordered_map<std::string, uint8_t>  locals_;
     uint8_t next_local_ = 0;
     uint8_t max_local_  = 0;
@@ -485,11 +500,12 @@ private:
             else if (match(TokKind::KwAssets))  parse_assets();
             else if (match(TokKind::KwImport))  parse_import(timeline_cursor);
             else if (match(TokKind::KwAudio))   parse_audio();
+            else if (match(TokKind::KwFont))    parse_font();
             else if (match(TokKind::KwVar))     parse_var();
             else if (match(TokKind::KwLet))     parse_top_level_let();
             else if (match(TokKind::KwRig))     parse_rig();
             else if (match(TokKind::KwShot))    parse_shot(timeline_cursor);
-            else error("Expected top-level declaration (canvas, palette, assets, import, audio, var, let, rig, or shot)");
+            else error("Expected top-level declaration (canvas, palette, assets, import, audio, font, var, let, rig, or shot)");
         }
     }
 
@@ -842,6 +858,17 @@ private:
         active_imports_.pop_back();
     }
 
+    void parse_font() {
+        const Token& path_tok = expect(TokKind::String, "Expected font file path string after 'font'");
+        fs::path canonical = resolve_script_rel_path(path_tok.text);
+        std::error_code ec;
+        if (!fs::is_regular_file(canonical, ec)) {
+            error("Font file not found: " + canonical.string());
+        }
+        track_external_file(canonical);
+        prog_.font_path = canonical.string();
+    }
+
     void parse_audio() {
         const Token& path_tok = expect(TokKind::String, "Expected audio file path string after 'audio'");
         fs::path canonical = resolve_script_rel_path(path_tok.text);
@@ -952,6 +979,9 @@ private:
         expect(TokKind::LParen, "Expected '(' after rig name");
 
         locals_.clear();
+        loop_stack_.clear();
+        xform_depth_   = 0;
+        barrier_depth_ = 0;
         next_local_ = 0;
         max_local_  = 0;
 
@@ -971,12 +1001,23 @@ private:
         }
         expect(TokKind::RParen, "Expected ')' after rig parameters");
 
+        auto saved_loops   = std::move(loop_stack_);
+        uint32_t saved_xf  = xform_depth_;
+        uint32_t saved_bar = barrier_depth_;
+        loop_stack_.clear();
+        xform_depth_   = 0;
+        barrier_depth_ = 0;
+
         uint32_t entry = static_cast<uint32_t>(prog_.code.size());
         size_t rig_slot = prog_.rigs.size();
         prog_.rigs.push_back({name.text, entry, param_count, param_count});
 
         parse_block();
         emit_op(OpCode::RET_RIG);
+
+        loop_stack_    = std::move(saved_loops);
+        xform_depth_   = saved_xf;
+        barrier_depth_ = saved_bar;
 
         prog_.rigs[rig_slot].local_count = max_local_;
     }
@@ -1100,12 +1141,16 @@ private:
                 emit_op(OpCode::STORE_LOCAL);
                 emit_u8(slot);
             }
-        } else if (match(TokKind::KwIf))    parse_if();
-        else if (match(TokKind::KwWhile))   parse_while();
-        else if (match(TokKind::KwFor))     parse_for();
+        } else if (match(TokKind::KwIf))      parse_if();
+        else if (match(TokKind::KwWhile))     parse_while();
+        else if (match(TokKind::KwFor))       parse_for();
+        else if (match(TokKind::KwBreak))     parse_break();
+        else if (match(TokKind::KwContinue))  parse_continue();
         else if (match(TokKind::KwGroup)) {
             emit_op(OpCode::PUSH_XFORM);
+            ++xform_depth_;
             parse_block();
+            --xform_depth_;
             emit_op(OpCode::POP_XFORM);
         }
         else if (check(TokKind::Ident))     parse_ident_statement();
@@ -1264,16 +1309,20 @@ private:
         emit_u8(cache_flag);
         next_local_ = opacity_slot;
 
+        ++barrier_depth_;
         parse_block();
+        --barrier_depth_;
 
         emit_op(OpCode::END_LAYER);
     }
 
     void parse_clip() {
         emit_op(OpCode::BEGIN_CLIP);
+        ++barrier_depth_;
         parse_block();
         emit_op(OpCode::END_CLIP_SHAPE);
         parse_block();
+        --barrier_depth_;
         emit_op(OpCode::END_CLIP);
     }
 
@@ -1549,13 +1598,45 @@ private:
         }
     }
 
+    void parse_break() {
+        if (loop_stack_.empty()) error("'break' used outside of a loop");
+        LoopContext& ctx = loop_stack_.back();
+        if (barrier_depth_ != ctx.barrier_depth) {
+            error("'break' cannot exit a layer or clip block");
+        }
+        for (uint32_t i = ctx.xform_depth; i < xform_depth_; ++i) {
+            emit_op(OpCode::POP_XFORM);
+        }
+        ctx.break_jumps.push_back(emit_jump(OpCode::JMP));
+    }
+
+    void parse_continue() {
+        if (loop_stack_.empty()) error("'continue' used outside of a loop");
+        LoopContext& ctx = loop_stack_.back();
+        if (barrier_depth_ != ctx.barrier_depth) {
+            error("'continue' cannot jump across a layer or clip block");
+        }
+        for (uint32_t i = ctx.xform_depth; i < xform_depth_; ++i) {
+            emit_op(OpCode::POP_XFORM);
+        }
+        if (ctx.is_for) {
+            ctx.continue_jumps.push_back(emit_jump(OpCode::JMP));
+        } else {
+            emit_back_loop(ctx.loop_start);
+        }
+    }
+
     void parse_while() {
         size_t loop_start = prog_.code.size();
         parse_expr();
         size_t exit_jmp = emit_jump(OpCode::JMP_IF_FALSE);
+        loop_stack_.push_back({false, loop_start, xform_depth_, barrier_depth_, {}, {}});
         parse_block();
+        LoopContext ctx = std::move(loop_stack_.back());
+        loop_stack_.pop_back();
         emit_back_loop(loop_start);
         patch_jump(exit_jmp);
+        for (size_t pos : ctx.break_jumps) patch_jump(pos);
     }
 
     void parse_for() {
@@ -1585,8 +1666,12 @@ private:
         emit_op(OpCode::CMP_LT);
         size_t exit_jmp = emit_jump(OpCode::JMP_IF_FALSE);
 
+        loop_stack_.push_back({true, loop_start, xform_depth_, barrier_depth_, {}, {}});
         parse_block();
+        LoopContext ctx = std::move(loop_stack_.back());
+        loop_stack_.pop_back();
 
+        for (size_t pos : ctx.continue_jumps) patch_jump(pos);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(var_slot);
         emit_f32(1.0f);
         emit_op(OpCode::ADD);
@@ -1594,6 +1679,7 @@ private:
 
         emit_back_loop(loop_start);
         patch_jump(exit_jmp);
+        for (size_t pos : ctx.break_jumps) patch_jump(pos);
     }
 
     void parse_ident_statement() {
@@ -2747,6 +2833,9 @@ private:
                 if (id.text == "abs" && argc == 1)             emit_op(OpCode::ABS);
                 else if (id.text == "sin" && argc == 1)        emit_op(OpCode::SIN);
                 else if (id.text == "cos" && argc == 1)        emit_op(OpCode::COS);
+                else if (id.text == "tan" && argc == 1)        emit_op(OpCode::TAN);
+                else if (id.text == "atan2" && argc == 2)      emit_op(OpCode::ATAN2);
+                else if (id.text == "lerp" && argc == 3)       emit_op(OpCode::LERP);
                 else if (id.text == "sqrt" && argc == 1)       emit_op(OpCode::SQRT);
                 else if (id.text == "exp" && argc == 1)        emit_op(OpCode::EXP);
                 else if (id.text == "floor" && argc == 1)      emit_op(OpCode::FLOOR);
