@@ -24,6 +24,7 @@
       "begin": "\"",
       "end": "\"",
       "patterns": [
+        { "name": "constant.character.escape.masl", "match": "\\\\." },
         {
           "name": "meta.interpolation.masl",
           "begin": "\\{(?!\\{)",
@@ -41,7 +42,7 @@
     },
     "colors": {
       "name": "constant.other.color.rgb-value.masl",
-      "match": "#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?\\b"
+      "match": "#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\\b"
     },
     "numbers": {
       "name": "constant.numeric.masl",
@@ -59,7 +60,7 @@
         },
         {
           "name": "constant.language.masl",
-          "match": "\\b(true|false|normal|multiply|screen|overlay|mask|cutout|add|additive|none|tree_rim|hill_rim|left|center|right|linear|sine_in|sine_out|sine_inout|quad_in|quad_out|quad_inout|cubic_in|cubic_out|cubic_inout|quint_in|quint_out|quint_inout|back_out|back_inout|elastic_out|bounce_out|crossfade|dip_to_black|dip|wipe|slide)\\b"
+          "match": "\\b(true|false|transparent|normal|multiply|screen|overlay|mask|cutout|add|additive|none|tree_rim|hill_rim|left|center|right|linear|sine_in|sine_out|sine_inout|quad_in|quad_out|quad_inout|cubic_in|cubic_out|cubic_inout|quint_in|quint_out|quint_inout|back_out|back_inout|elastic_out|bounce_out|crossfade|dip_to_black|dip|wipe|slide)\\b"
         }
       ]
     },
@@ -81,7 +82,7 @@
     },
     "operators": {
       "name": "keyword.operator.masl",
-      "match": "(->|\\.\\.|==|!=|<=|>=|[+\\-*/%=<>:])"
+      "match": "(->|\\.\\.|&&|\\|\\||==|!=|<=|>=|[!+\\-*/%=<>:])"
     }
   }
 }

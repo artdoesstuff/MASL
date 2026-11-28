@@ -51,7 +51,8 @@ private:
 
     struct SdfUniforms {
         int uCommands = -1, uFontAtlas = -1, uFontIsSdf = -1, uPathSegs = -1, uBlitTex = -1;
-        int uClipTex = -1, uHasClip = -1, uResolution = -1, uCamRow0 = -1, uCamRow1 = -1, uBaseInstance = -1;
+        int uClipTex = -1, uHasClip = -1, uIsClipPass = -1;
+        int uResolution = -1, uCamRow0 = -1, uCamRow1 = -1, uBaseInstance = -1;
     } sdf_u_;
 
     struct BlendUniforms {

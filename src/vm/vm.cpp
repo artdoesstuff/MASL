@@ -239,7 +239,6 @@ struct PathBuilder {
     void add_quad(PathSeg* segs, uint32_t& count, uint32_t max_segs,
                   float cx, float cy, float x1, float y1) noexcept {
         if (!has_point || count >= max_segs) return;
-        // 8-chord quadratic Bezier arc length estimate
         float approx_len = 0.0f;
         float px = cur_x, py = cur_y;
         for (int k = 1; k <= 8; ++k) {
@@ -501,6 +500,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::CMP_GE: { float b = pop(), a = pop(); push(a >= b ? 1.0f : 0.0f); break; }
             case OpCode::CMP_EQ: { float b = pop(), a = pop(); push(std::fabs(a - b) < 1e-5f ? 1.0f : 0.0f); break; }
             case OpCode::CMP_NE: { float b = pop(), a = pop(); push(std::fabs(a - b) >= 1e-5f ? 1.0f : 0.0f); break; }
+            case OpCode::NOT:    { push(pop() == 0.0f ? 1.0f : 0.0f); break; }
 
             case OpCode::JMP: {
                 int16_t off = read_i16();
@@ -523,11 +523,19 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::CALL_RIG: {
                 uint16_t rig_idx   = read_u16();
                 uint8_t  arg_count = read_u8();
+                if (rig_idx >= prog.rigs.size()) {
+                    out_error = "Invalid rig index";
+                    return false;
+                }
+                const auto& rig = prog.rigs[rig_idx];
+                if (arg_count != rig.param_count) {
+                    out_error = "Rig argument count mismatch";
+                    return false;
+                }
                 if (csp >= VirtualMachine::MAX_CALL_DEPTH || xsp + 1 >= VirtualMachine::MAX_XFORM_DEPTH) {
                     out_error = "Rig call depth exceeded";
                     return false;
                 }
-                const auto& rig = prog.rigs[rig_idx];
                 uint32_t next_base = local_base + std::max<uint32_t>(cur_local_count, 1u);
                 if (next_base + rig.local_count > VirtualMachine::MAX_LOCALS) {
                     out_error = "VM local variable overflow";
@@ -681,6 +689,10 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 key ^= uint64_t(shot_index + 1) * 0x9e3779b97f4a7c15ull;
                 key ^= uint64_t(layer_ordinal + 1) * 0xbf58476d1ce4e5b9ull;
                 key ^= uint64_t(L.name_hash) << 17u;
+                for (int ci = 0; ci < 6; ++ci) {
+                    int32_t q = static_cast<int32_t>(std::llround(double(out_slice.camera.xform[ci]) * 1024.0));
+                    key ^= uint64_t(static_cast<uint32_t>(q)) + 0x9e3779b97f4a7c15ull + (key << 6) + (key >> 2);
+                }
                 L.cache_key = key;
                 ++layer_ordinal;
                 in_layer = true;
@@ -1242,10 +1254,12 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         return false;
     }
 
-    out_packet.commands      = cmds;
-    out_packet.path_segments = segs;
-    out_packet.layers        = layers;
-    out_packet.post_passes   = posts;
+    out_packet.commands          = cmds;
+    out_packet.path_segments     = segs;
+    out_packet.layers            = layers;
+    out_packet.post_passes       = posts;
+    out_packet.command_capacity  = dyn_max_cmds;
+    out_packet.path_seg_capacity = dyn_max_segs;
 
     if (prog.shots.empty()) {
         return true;

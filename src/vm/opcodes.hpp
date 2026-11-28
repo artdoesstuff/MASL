@@ -27,8 +27,9 @@ enum class OpCode : uint8_t {
     NOISE2, NOISE3, RAND1,
     PACK_RGBA, SCALE_ALPHA, MIX_COLOR,
 
-    // Comparisons
+    // Comparisons & Logic
     CMP_LT, CMP_LE, CMP_GT, CMP_GE, CMP_EQ, CMP_NE,
+    NOT,
 
     // Control Flow & Rigs
     JMP,             // [i16 rel_offset]

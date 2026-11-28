@@ -28,7 +28,6 @@ int main() {
         assert(pkt != nullptr);
         assert(pkt->command_count >= 3);
         assert(pkt->path_seg_count >= 2);
-        // Cumulative arc length on the bezier must be strictly positive and monotonic
         assert(pkt->path_segments[pkt->path_seg_count - 1].pad > 10.0f);
     }
 
@@ -56,7 +55,6 @@ int main() {
         assert(pkt_a && pkt_a->command_count == 40);
         masl::DrawCmd first_snap = pkt_a->commands[0];
 
-        // Scrub elsewhere then scrub back to 0.3f
         assert(masl_eval_frame(eng, 0.1f) != nullptr);
         const auto* pkt_b = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.3f));
         assert(pkt_b && pkt_b->command_count == 40);
@@ -71,7 +69,6 @@ int main() {
         const auto* pkt_q4 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.2f));
         assert(pkt_q4 != nullptr);
         uint32_t cmds_q4 = pkt_q4->command_count;
-        // 4 csv bars + 4 json bars + glyphs for "Report: Q4"
         assert(cmds_q4 >= 16);
         assert(masl_get_import_count(eng) >= 2);
     }
@@ -87,7 +84,97 @@ int main() {
         assert(std::fabs(pkt->layers[1].offset_x - 10.0f) < 1e-4f);
     }
 
+    // 6. Test shot transition overlap continuity (no replay jump on shot B)
+    {
+        const char* trans_src = R"MASL(
+canvas 320x180 @ 10fps
+shot "A" (2.0s) transition crossfade(0.5s) {
+  rect(0, 0, 10, 10, fill: #FFF)
+}
+shot "B" (2.0s) {
+  circle(time * 100.0, 50, r: 10, fill: #F00)
+}
+)MASL";
+        assert(masl_compile(eng, trans_src, std::strlen(trans_src)));
+        masl_info_t info = masl_get_info(eng);
+        assert(std::fabs(info.total_duration_sec - 3.5f) < 1e-4f);
+        assert(std::fabs(masl_get_shot_start_sec(eng, 1) - 1.5f) < 1e-4f);
+
+        const auto* pkt_mid = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 1.75f));
+        assert(pkt_mid && pkt_mid->shot_count == 2);
+        uint32_t b_cmd_mid = pkt_mid->layers[pkt_mid->shots[1].layer_offset].cmd_offset;
+        assert(std::fabs(pkt_mid->commands[b_cmd_mid].geom[0] - 25.0f) < 1e-3f);
+
+        const auto* pkt_after = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 2.0f));
+        assert(pkt_after && pkt_after->shot_count == 1);
+        assert(std::fabs(pkt_after->commands[0].geom[0] - 50.0f) < 1e-3f);
+    }
+
+    // 7. Test logical operators (&&, ||, !), else if, lexical loop scoping, #RGB, escapes & --var "007"
+    {
+        masl_clear_vars(eng);
+        masl_set_var(eng, "code", "007");
+        const char* lang_src = R"MASL(
+canvas 320 x 180 @ 10fps
+var code = "000"
+shot "lang" (1.0s) {
+  let x = 5
+  if x > 0 && !(x == 10) {
+    if false_flag == 1 || x == 5 {
+      rect(10, 10, 20, 20, fill: #F0A)
+    } else if x == 6 {
+      rect(0, 0, 1, 1, fill: #000)
+    }
+  }
+  text("ID: \"{code}\"", 10, 40, size: 16, color: #FFF)
+  for k in 0..3 { let a = k }
+  for k in 0..3 { let b = k }
+}
+)MASL";
+        assert(masl_compile(eng, lang_src, std::strlen(lang_src)));
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.1f));
+        assert(pkt != nullptr);
+        // 1 rect + glyphs for `ID: "007"` (10 visible glyphs)
+        assert(pkt->command_count == 11);
+        assert(pkt->commands[0].fill_color == masl::pack_rgba(255, 0, 170, 255));
+    }
+
+    // 8. Test negative compiler checks: rig arity mismatch, bad hex color, unterminated string
+    {
+        const char* bad_rig = R"MASL(
+canvas 320x180 @ 10fps
+rig Box(x, y) { rect(x, y, 10, 10, fill: #FFF) }
+shot "s" (1.0s) { Box(10) }
+)MASL";
+        assert(!masl_compile(eng, bad_rig, std::strlen(bad_rig)));
+
+        const char* bad_hex = R"MASL(
+canvas 320x180 @ 10fps
+shot "s" (1.0s) { fill(#12345) }
+)MASL";
+        assert(!masl_compile(eng, bad_hex, std::strlen(bad_hex)));
+
+        const char* bad_str = "canvas 320x180 @ 10fps\nshot \"unclosed (1.0s) {}\n";
+        assert(!masl_compile(eng, bad_str, std::strlen(bad_str)));
+    }
+
+    // 9. Test HUD arena capacity guard
+    {
+        masl_engine_t* small_eng = masl_create(64 * 1024);
+        const char* simple_src = "canvas 320x180 @ 10fps\nshot \"s\" (1.0s) { rect(0,0,10,10,fill:#FFF) }\n";
+        assert(masl_compile(small_eng, simple_src, std::strlen(simple_src)));
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(small_eng, 0.0f));
+        assert(pkt != nullptr && pkt->command_capacity < 1000);
+        masl_hud_begin(small_eng);
+        for (uint32_t i = 0; i < pkt->command_capacity + 50; ++i) {
+            masl_hud_rect(small_eng, 0, 0, 5, 5, 0xFFFFFFFFu, 0, 0.0f);
+        }
+        masl_hud_end(small_eng);
+        assert(pkt->command_count == pkt->command_capacity);
+        masl_destroy(small_eng);
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 5 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 9 VM/compiler regression tests passed.\n");
     return 0;
 }

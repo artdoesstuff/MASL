@@ -230,6 +230,9 @@ struct FramePacket {
     uint32_t          font_atlas_h;
     uint32_t          font_atlas_is_sdf;
     uint64_t          font_atlas_version;
+
+    uint32_t          command_capacity;
+    uint32_t          path_seg_capacity;
 };
 
 } // namespace masl

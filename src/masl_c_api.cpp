@@ -33,7 +33,7 @@ constexpr float kIdXform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
 
 masl::DrawCmd* alloc_hud_cmd(masl_engine_t* engine) {
     if (!engine || !engine->hud_active || !engine->packet.commands) return nullptr;
-    if (engine->packet.command_count >= masl::VirtualMachine::MAX_CMDS) return nullptr;
+    if (engine->packet.command_count >= engine->packet.command_capacity) return nullptr;
     auto* cmds = const_cast<masl::DrawCmd*>(engine->packet.commands);
     masl::DrawCmd* c = &cmds[engine->packet.command_count++];
     std::memset(c, 0, sizeof(masl::DrawCmd));
@@ -177,10 +177,20 @@ const char* masl_get_active_caption(const masl_engine_t* engine) {
 void masl_hud_begin(masl_engine_t* engine) {
     if (!engine) return;
     if (!engine->packet.commands) {
-        engine->packet.commands = engine->arena.alloc<masl::DrawCmd>(masl::VirtualMachine::MAX_CMDS);
+        const size_t avail = engine->arena.remaining();
+        const uint32_t cap = std::min<uint32_t>(
+            masl::VirtualMachine::MAX_CMDS,
+            static_cast<uint32_t>((avail / 2u) / sizeof(masl::DrawCmd)));
+        engine->packet.commands = cap ? engine->arena.alloc<masl::DrawCmd>(cap) : nullptr;
+        engine->packet.command_capacity = engine->packet.commands ? cap : 0;
     }
     if (!engine->packet.path_segments) {
-        engine->packet.path_segments = engine->arena.alloc<masl::PathSeg>(masl::VirtualMachine::MAX_SEGS);
+        const size_t avail = engine->arena.remaining();
+        const uint32_t cap = std::min<uint32_t>(
+            masl::VirtualMachine::MAX_SEGS,
+            static_cast<uint32_t>(avail / sizeof(masl::PathSeg)));
+        engine->packet.path_segments = cap ? engine->arena.alloc<masl::PathSeg>(cap) : nullptr;
+        engine->packet.path_seg_capacity = engine->packet.path_segments ? cap : 0;
     }
     if (!engine->packet.commands) return;
 
@@ -251,7 +261,7 @@ void masl_hud_triangle(masl_engine_t* engine,
                        float x0, float y0, float x1, float y1, float x2, float y2,
                        uint32_t fill_rgba) {
     if (!engine || !engine->hud_active || !engine->packet.path_segments) return;
-    if (engine->packet.path_seg_count + 3 > masl::VirtualMachine::MAX_SEGS) return;
+    if (engine->packet.path_seg_count + 3 > engine->packet.path_seg_capacity) return;
     masl::DrawCmd* c = alloc_hud_cmd(engine);
     if (!c) return;
 
@@ -282,7 +292,7 @@ void masl_hud_text(masl_engine_t* engine, const char* text,
                                text, x, y, size, align,
                                color_rgba, masl::PRIM_SCREEN_SPACE, kIdXform,
                                cmds, engine->packet.command_count,
-                               masl::VirtualMachine::MAX_CMDS);
+                               engine->packet.command_capacity);
 }
 
 void masl_hud_end(masl_engine_t* engine) {
