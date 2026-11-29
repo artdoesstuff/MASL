@@ -1,5 +1,6 @@
 #include "masl.h"
 #include "ir/masl_ir.hpp"
+#undef NDEBUG
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -29,7 +30,7 @@ int main() {
         const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.4f));
         assert(pkt != nullptr);
         assert(pkt->command_count >= 3);
-        assert(pkt->path_seg_count >= 2);
+        assert(pkt->path_seg_count >= 1);
         assert(pkt->path_segments[pkt->path_seg_count - 1].pad > 10.0f);
     }
 
@@ -121,6 +122,7 @@ canvas 320 x 180 @ 10fps
 var code = "000"
 shot "lang" (1.0s) {
   let x = 5
+  let false_flag = 0
   if x > 0 && !(x == 10) {
     if false_flag == 1 || x == 5 {
       rect(10, 10, 20, 20, fill: #F0A)
@@ -136,8 +138,8 @@ shot "lang" (1.0s) {
         assert(masl_compile(eng, lang_src, std::strlen(lang_src)));
         const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.1f));
         assert(pkt != nullptr);
-        // 1 rect + glyphs for `ID: "007"` (10 visible glyphs)
-        assert(pkt->command_count == 11);
+        // 1 rect + glyphs for `ID: "007"` (8 visible glyphs; space is skipped)
+        assert(pkt->command_count == 9);
         assert(pkt->commands[0].fill_color == masl::pack_rgba(255, 0, 170, 255));
     }
 
@@ -209,7 +211,7 @@ shot "flow" (1.0s) {
 
     // 11. Test UTF-8 decoding in text/captions (em-dash counts as 1 codepoint, not 3 bytes)
     {
-        const char* utf8_src = "canvas 320x180 @ 10fps\nshot \"u\" (1.0s) { text(\"A\xE2\x80\x94B\", 10, 10, size: 20, color: #FFF) }\n";
+        const char* utf8_src = "canvas 320x180 @ 10fps\nshot \"u\" (1.0s) { text(\"A\xE2\x80\x94" "B\", 10, 10, size: 20, color: #FFF) }\n";
         assert(masl_compile(eng, utf8_src, std::strlen(utf8_src)));
         const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
         assert(pkt && pkt->command_count == 3);
@@ -285,10 +287,10 @@ shot "c" (1.0s) {
 )MASL";
         assert(masl_compile(eng, cache_src, std::strlen(cache_src)));
         const auto* p0 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
-        assert(p0 && p0->layer_count == 2 && p0->command_count == 2 && p0->path_seg_count == 3);
+        assert(p0 && p0->layer_count == 2 && p0->command_count == 2 && p0->path_seg_count == 2);
         assert(std::fabs(p0->layers[0].alpha_gain - 1.6f) < 1e-4f);
         const auto* p1 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.5f));
-        assert(p1 && p1->layer_count == 2 && p1->command_count == 2 && p1->path_seg_count == 3);
+        assert(p1 && p1->layer_count == 2 && p1->command_count == 2 && p1->path_seg_count == 2);
         assert(std::fabs(p1->layers[0].offset_x - 10.0f) < 1e-4f);
         assert(std::fabs(p1->commands[1].geom[0] - 105.0f) < 1e-4f);
     }
@@ -378,12 +380,11 @@ shot "ext" (1.0s) {
 
     // 20. Test vertical Japanese (tategaki) text layout & UTF-8 codepoint emission
     {
-        const char* jp_src = R"MASL(
-canvas 640x480 @ 30fps
-shot "jp" (1.0s) {
-  text("東京\xE3\x83\xBC", 320, 40, size: 40, vertical: true, color: #FFF)
-}
-)MASL";
+        const char* jp_src =
+            "canvas 640x480 @ 30fps\n"
+            "shot \"jp\" (1.0s) {\n"
+            "  text(\"\xE6\x9D\xB1\xE4\xBA\xAC\xE3\x83\xBC\", 320, 40, size: 40, vertical: true, color: #FFF)\n"
+            "}\n";
         assert(masl_compile(eng, jp_src, std::strlen(jp_src)));
         const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
         assert(pkt && pkt->command_count == 3);

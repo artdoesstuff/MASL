@@ -2131,9 +2131,6 @@ private:
             } else if (key.text == "screen") {
                 const Token& b = expect(TokKind::Ident, "Expected true or false");
                 if (b.text == "true") flags |= PRIM_SCREEN_SPACE;
-            } else if (key.text == "vertical") {
-                const Token& b = expect(TokKind::Ident, "Expected true or false");
-                if (b.text == "true") flags |= PRIM_TEXT_VERTICAL;
             } else {
                 error("Unknown blit option: " + key.text);
             }
@@ -2414,6 +2411,9 @@ private:
             } else if (key.text == "screen") {
                 const Token& b = expect(TokKind::Ident, "Expected true or false");
                 if (b.text == "true") flags |= PRIM_SCREEN_SPACE;
+            } else if (key.text == "vertical") {
+                const Token& b = expect(TokKind::Ident, "Expected true or false");
+                if (b.text == "true") flags |= PRIM_TEXT_VERTICAL;
             } else {
                 error("Unknown text option: " + key.text);
             }

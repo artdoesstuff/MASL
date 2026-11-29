@@ -4,6 +4,7 @@
 #include "masl_font.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -165,6 +166,174 @@ std::vector<fs::path> collect_font_candidates(bool prefer_cjk) {
     return candidates;
 }
 
+struct EdtScratch {
+    std::vector<uint8_t> hi_bmp;
+    std::vector<float>   grid;
+    std::vector<float>   tmp;
+    std::vector<float>   d2_out;
+    std::vector<float>   d2_in;
+    std::vector<float>   col_in;
+    std::vector<float>   col_out;
+    std::vector<int>     v;
+    std::vector<float>   z;
+    std::vector<uint8_t> sdf_out;
+};
+
+void edt_1d(const float* f, float* d, int n, int* v, float* z) {
+    constexpr float INF = 1e12f;
+    int k = -1;
+    for (int q = 0; q < n; ++q) {
+        if (f[q] >= INF * 0.5f) continue;
+        if (k < 0) {
+            k = 0;
+            v[0] = q;
+            z[0] = -1e20f;
+            z[1] =  1e20f;
+            continue;
+        }
+        float s = 0.0f;
+        for (;;) {
+            int vk = v[k];
+            double num = (double(f[q]) + double(q) * double(q)) -
+                         (double(f[vk]) + double(vk) * double(vk));
+            s = static_cast<float>(num / double(2 * (q - vk)));
+            if (s > z[k]) break;
+            --k;
+            if (k < 0) break;
+        }
+        ++k;
+        v[k] = q;
+        z[k] = (k == 0) ? -1e20f : s;
+        z[k + 1] = 1e20f;
+    }
+    if (k < 0) {
+        for (int q = 0; q < n; ++q) d[q] = INF;
+        return;
+    }
+    int idx = 0;
+    for (int q = 0; q < n; ++q) {
+        while (z[idx + 1] < float(q)) ++idx;
+        float diff = float(q - v[idx]);
+        d[q] = diff * diff + f[v[idx]];
+    }
+}
+
+void edt_2d(const float* src, float* dst, int w, int h, EdtScratch& sc) {
+    const int max_dim = std::max(w, h);
+    sc.tmp.resize(size_t(w) * size_t(h));
+    sc.col_in.resize(size_t(h));
+    sc.col_out.resize(size_t(h));
+    sc.v.resize(size_t(max_dim));
+    sc.z.resize(size_t(max_dim + 2));
+
+    for (int x = 0; x < w; ++x) {
+        for (int y = 0; y < h; ++y) {
+            sc.col_in[size_t(y)] = src[size_t(y) * size_t(w) + size_t(x)];
+        }
+        edt_1d(sc.col_in.data(), sc.col_out.data(), h, sc.v.data(), sc.z.data());
+        for (int y = 0; y < h; ++y) {
+            sc.tmp[size_t(y) * size_t(w) + size_t(x)] = sc.col_out[size_t(y)];
+        }
+    }
+
+    for (int y = 0; y < h; ++y) {
+        edt_1d(sc.tmp.data() + size_t(y) * size_t(w),
+               dst + size_t(y) * size_t(w),
+               w, sc.v.data(), sc.z.data());
+    }
+}
+
+// High-quality 4x supersampled EDT SDF for CFF/OpenType cubic fonts (stbtt_GetCodepointSDF ignores STBTT_vcubic).
+bool bake_glyph_sdf_edt(const stbtt_fontinfo& font,
+                        float bake_scale,
+                        int cp,
+                        int sdf_pad,
+                        EdtScratch& sc,
+                        int& out_w, int& out_h,
+                        int& out_xoff, int& out_yoff) {
+    int ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
+    stbtt_GetCodepointBitmapBox(&font, cp, bake_scale, bake_scale, &ix0, &iy0, &ix1, &iy1);
+    const int bw = ix1 - ix0;
+    const int bh = iy1 - iy0;
+    if (bw <= 0 || bh <= 0) {
+        out_w = out_h = out_xoff = out_yoff = 0;
+        return false;
+    }
+
+    constexpr int   OS  = 4;
+    constexpr float INF = 1e12f;
+
+    const int gw = bw + 2 * sdf_pad;
+    const int gh = bh + 2 * sdf_pad;
+    const int hi_w = gw * OS;
+    const int hi_h = gh * OS;
+    const size_t hi_n = size_t(hi_w) * size_t(hi_h);
+
+    const float hi_scale = bake_scale * float(OS);
+    int hix0 = 0, hiy0 = 0, hix1 = 0, hiy1 = 0;
+    stbtt_GetCodepointBitmapBox(&font, cp, hi_scale, hi_scale, &hix0, &hiy0, &hix1, &hiy1);
+    const int hbw = std::min(hix1 - hix0, hi_w);
+    const int hbh = std::min(hiy1 - hiy0, hi_h);
+    if (hbw <= 0 || hbh <= 0) {
+        out_w = out_h = out_xoff = out_yoff = 0;
+        return false;
+    }
+
+    const int dst_x = std::clamp(hix0 - (ix0 - sdf_pad) * OS, 0, hi_w - hbw);
+    const int dst_y = std::clamp(hiy0 - (iy0 - sdf_pad) * OS, 0, hi_h - hbh);
+
+    sc.hi_bmp.assign(hi_n, 0);
+    stbtt_MakeCodepointBitmap(&font,
+                              sc.hi_bmp.data() + size_t(dst_y) * size_t(hi_w) + size_t(dst_x),
+                              hbw, hbh, hi_w,
+                              hi_scale, hi_scale, cp);
+
+    sc.grid.resize(hi_n);
+    sc.d2_out.resize(hi_n);
+    sc.d2_in.resize(hi_n);
+
+    for (size_t i = 0; i < hi_n; ++i) {
+        sc.grid[i] = (sc.hi_bmp[i] >= 128u) ? 0.0f : INF;
+    }
+    edt_2d(sc.grid.data(), sc.d2_out.data(), hi_w, hi_h, sc);
+
+    for (size_t i = 0; i < hi_n; ++i) {
+        sc.grid[i] = (sc.hi_bmp[i] >= 128u) ? INF : 0.0f;
+    }
+    edt_2d(sc.grid.data(), sc.d2_in.data(), hi_w, hi_h, sc);
+
+    sc.sdf_out.resize(size_t(gw) * size_t(gh));
+    const float dist_scale = 128.0f / float(sdf_pad);
+    const float inv_os3    = 1.0f / float(OS * OS * OS);
+
+    for (int oy = 0; oy < gh; ++oy) {
+        for (int ox = 0; ox < gw; ++ox) {
+            float sum_sd = 0.0f;
+            for (int sy = 0; sy < OS; ++sy) {
+                const size_t row_base = size_t(oy * OS + sy) * size_t(hi_w) + size_t(ox * OS);
+                for (int sx = 0; sx < OS; ++sx) {
+                    const size_t idx = row_base + size_t(sx);
+                    if (sc.hi_bmp[idx] >= 128u) {
+                        sum_sd += std::sqrt(sc.d2_in[idx]) - 0.5f;
+                    } else {
+                        sum_sd -= std::sqrt(sc.d2_out[idx]) - 0.5f;
+                    }
+                }
+            }
+            const float sd_px = sum_sd * inv_os3;
+            const float val   = 128.0f + sd_px * dist_scale;
+            sc.sdf_out[size_t(oy) * size_t(gw) + size_t(ox)] =
+                static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+        }
+    }
+
+    out_w    = gw;
+    out_h    = gh;
+    out_xoff = ix0 - sdf_pad;
+    out_yoff = iy0 - sdf_pad;
+    return true;
+}
+
 bool try_bake_ttf(const fs::path& font_path,
                   const std::vector<uint32_t>& extra_cps,
                   uint32_t probe_cp,
@@ -195,7 +364,7 @@ bool try_bake_ttf(const fs::path& font_path,
     const float unit_scale = stbtt_ScaleForPixelHeight(&font, 1.0f);
     if (unit_scale <= 0.0f) return false;
 
-    const bool large_atlas = (extra_cps.size() > 75);
+    const bool large_atlas = (extra_cps.size() > 40);
     const float    BAKE_PX = large_atlas ? 56.0f : 64.0f;
     constexpr int  SDF_PAD = 6;
     const uint32_t ATLAS_W = large_atlas ? 2048u : 1024u;
@@ -217,6 +386,9 @@ bool try_bake_ttf(const fs::path& font_path,
     uint32_t pen_y = GUTTER;
     uint32_t row_h = 0;
 
+    const bool is_cff_font = (font.cff.size != 0);
+    EdtScratch edt_scratch;
+
     auto bake_glyph = [&](int cp, GlyphMetric& m) {
         int adv = 0, lsb = 0;
         stbtt_GetCodepointHMetrics(&font, cp, &adv, &lsb);
@@ -224,11 +396,21 @@ bool try_bake_ttf(const fs::path& font_path,
         m.xadvance = float(adv) * unit_scale;
 
         int gw = 0, gh = 0, xoff = 0, yoff = 0;
-        unsigned char* bmp = stbtt_GetCodepointSDF(
-            &font, bake_scale, cp, SDF_PAD, 128, 128.0f / float(SDF_PAD),
-            &gw, &gh, &xoff, &yoff);
+        const unsigned char* bmp_src = nullptr;
+        unsigned char* stb_bmp = nullptr;
 
-        if (bmp && gw > 0 && gh > 0) {
+        if (is_cff_font) {
+            if (bake_glyph_sdf_edt(font, bake_scale, cp, SDF_PAD, edt_scratch, gw, gh, xoff, yoff)) {
+                bmp_src = edt_scratch.sdf_out.data();
+            }
+        } else {
+            stb_bmp = stbtt_GetCodepointSDF(
+                &font, bake_scale, cp, SDF_PAD, 128, 128.0f / float(SDF_PAD),
+                &gw, &gh, &xoff, &yoff);
+            bmp_src = stb_bmp;
+        }
+
+        if (bmp_src && gw > 0 && gh > 0) {
             if (pen_x + uint32_t(gw) + GUTTER > ATLAS_W) {
                 pen_x = GUTTER;
                 pen_y += row_h + GUTTER;
@@ -237,7 +419,7 @@ bool try_bake_ttf(const fs::path& font_path,
             if (pen_y + uint32_t(gh) + GUTTER <= ATLAS_H) {
                 for (int y = 0; y < gh; ++y) {
                     std::memcpy(&out_atlas.pixels[(pen_y + uint32_t(y)) * ATLAS_W + pen_x],
-                                bmp + size_t(y) * size_t(gw),
+                                bmp_src + size_t(y) * size_t(gw),
                                 size_t(gw));
                 }
                 m.u0      = float(pen_x) / float(ATLAS_W);
@@ -254,8 +436,8 @@ bool try_bake_ttf(const fs::path& font_path,
                 row_h = std::max(row_h, uint32_t(gh));
             }
         }
-        if (bmp) {
-            stbtt_FreeSDF(bmp, nullptr);
+        if (stb_bmp) {
+            stbtt_FreeSDF(stb_bmp, nullptr);
         }
     };
 
