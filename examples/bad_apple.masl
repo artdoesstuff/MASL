@@ -151,9 +151,9 @@ shot "bad_apple_mv" (228.0s) {
         let sf = 0.25 + 0.65 * hash(i, 5)
         let br = sb * (0.82 + 0.18 * sin(sf * time + sp)) * (1.0 - 0.6 * (sy / height))
 
-        circle(sx, sy, r: 1.8 * U, fill: with_alpha(white, clamp(br * 0.85, 0.0, 1.0)), falloff: 0.48 * U)
+        circle(sx, sy, r: 1.5 * U, fill: with_alpha(white, clamp(br * 0.95, 0.0, 1.0)), falloff: 0.36 * U)
         if sb > 0.5 {
-          circle(sx, sy, r: 4.5 * U, fill: with_alpha(white, clamp(br * 0.38, 0.0, 1.0)), falloff: 1.2 * U)
+          circle(sx, sy, r: 4.2 * U, fill: with_alpha(white, clamp(br * 0.42, 0.0, 1.0)), falloff: 1.0 * U)
         }
       }
     }
@@ -231,7 +231,7 @@ shot "bad_apple_mv" (228.0s) {
     let sway = amp * (0.6 * sin(2.0 * pi * time / 5.3) + 0.4 * sin(2.0 * pi * time / 2.9 + 1.0))
 
     layer tree(cache: true, offset_x: -cam * 0.45, opacity: 1.0, dissolve: vis, sway: sway, flutter: time, shade: tree_rim) {
-      TreeBranch(OX + 0.36 * 640.0 * U, 1.03 * height, 0.04, 0.215 * height, 0.075 * 640.0 * U, 0, U, OX, 11.0)
+      TreeBranch(OX + 0.37 * 640.0 * U, 1.03 * height, 0.04, 0.205 * height, 0.075 * 640.0 * U, 0, U, OX, 11.0)
     }
 
     layer hill(cache: true, offset_x: -cam * 0.75, opacity: 1.0, dissolve: vis, shade: hill_rim) {
@@ -287,7 +287,7 @@ shot "bad_apple_mv" (228.0s) {
   }
 
   // ---- Near petals
-  layer near_petals(blur: 0.85 * U) {
+  layer near_petals(blur: 1.20 * U) {
     for i in 0..NPET {
       if hash(i, 900) >= 0.80 {
         let spd  = 1.9

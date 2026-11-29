@@ -815,18 +815,19 @@ float vnoise2s(vec2 p) {
                mix(hash21s(i + vec2(0.0, 1.0)), hash21s(i + vec2(1.0, 1.0)), f.x), f.y);
 }
 
-// Continuous sub-pixel distance to silhouette via 12-direction march + binary refinement
-float eval_edge_dist(vec2 uv, vec2 px, float centerA, float stepSize, int numSteps,
+// Continuous sub-pixel distance to silhouette via 16-ray fine-to-coarse march + binary refinement
+float eval_edge_dist(vec2 uv, vec2 px, float centerA, float baseScale,
                      float maxDist, bool clampHoriz) {
+    float radii[8] = float[8](1.0, 2.2, 3.8, 6.0, 9.0, 13.0, 18.0, 25.0);
     float minDist = maxDist;
-    for (int k = 0; k < 12; ++k) {
-        float ang = float(k) * 0.523598776;
+    for (int k = 0; k < 16; ++k) {
+        float ang = float(k) * 0.392699082;
         vec2  dir = vec2(cos(ang), sin(ang));
         float prevRad = 0.0;
         float prevSa  = centerA;
 
-        for (int r = 1; r <= numSteps; ++r) {
-            float rad = float(r) * stepSize;
+        for (int r = 0; r < 8; ++r) {
+            float rad = radii[r] * baseScale;
             if (prevRad >= minDist) break;
 
             vec2 testUV = uv + dir * rad * px;
@@ -881,7 +882,7 @@ void main() {
     vec2 px = 1.0 / uResolution;
 
     if (uMode == 1) {
-        float minDist = eval_edge_dist(vUV, px, center.a, 4.0 * U, 6, 24.0 * U, true);
+        float minDist = eval_edge_dist(vUV, px, center.a, U, 25.0 * U, true);
 
         // 5x5 Gaussian-derivative kernel (sigma ~ 3.0*U), matching np.gradient(gf(tree, 3*U))
         float gx = 0.0;
@@ -900,16 +901,16 @@ void main() {
         }
 
         // Normalized to ~99th percentile so narrow branches stay mid-grey with soft rim light
-        float lit = clamp(-(gx * 0.85 + gy * -0.55) / 9.5, 0.0, 1.0);
+        float lit = clamp(-(gx * 0.85 + gy * -0.55) / 10.5, 0.0, 1.0);
         float n1 = vnoise2s(vUV * uResolution / (1.8 * U));
         float n2 = vnoise2s(vUV * uResolution / (3.4 * U) + vec2(19.3, 7.1));
         float tex = ((n1 * 0.65 + n2 * 0.35) - 0.5) * 2.4;
-        float shade = (0.42 + 0.34 * exp(-minDist / (9.0 * U)) +
-                       0.60 * lit * exp(-minDist / (16.0 * U))) * (1.0 + 0.10 * tex);
+        float shade = (0.42 + 0.28 * exp(-minDist / (7.0 * U)) +
+                       0.58 * lit * exp(-minDist / (14.0 * U))) * (1.0 + 0.10 * tex);
         shade = clamp(shade, 0.0, 1.0);
         oColor = vec4(vec3(shade) * center.a, center.a);
     } else if (uMode == 2) {
-        float minDist = eval_edge_dist(vUV, px, center.a, 8.0 * U, 8, 64.0 * U, false);
+        float minDist = eval_edge_dist(vUV, px, center.a, 2.56 * U, 64.0 * U, false);
         float shade = clamp(0.05 + 0.55 * exp(-minDist / (16.0 * U)) +
                             0.12 * exp(-minDist / (60.0 * U)), 0.0, 1.0);
         oColor = vec4(vec3(shade) * center.a, center.a);
