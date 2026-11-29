@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    masl_engine_t* engine = masl_create(8 * 1024 * 1024);
+    masl_engine_t* engine = masl_create(16 * 1024 * 1024);
     for (const auto& kv : opts.vars) {
         masl_set_var(engine, kv.first.c_str(), kv.second.c_str());
     }

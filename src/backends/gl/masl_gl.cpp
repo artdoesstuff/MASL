@@ -899,11 +899,11 @@ void main() {
             }
         }
 
-        // Normalized to ~99th percentile so narrow branches don't blow out to 1.0
-        float lit = clamp(-(gx * 0.85 + gy * -0.55) / 6.2, 0.0, 1.0);
+        // Normalized to ~99th percentile so narrow branches stay mid-grey with soft rim light
+        float lit = clamp(-(gx * 0.85 + gy * -0.55) / 9.5, 0.0, 1.0);
         float n1 = vnoise2s(vUV * uResolution / (1.8 * U));
         float n2 = vnoise2s(vUV * uResolution / (3.4 * U) + vec2(19.3, 7.1));
-        float tex = ((n1 * 0.65 + n2 * 0.35) - 0.5) * 4.5;
+        float tex = ((n1 * 0.65 + n2 * 0.35) - 0.5) * 2.4;
         float shade = (0.42 + 0.34 * exp(-minDist / (9.0 * U)) +
                        0.60 * lit * exp(-minDist / (16.0 * U))) * (1.0 + 0.10 * tex);
         shade = clamp(shade, 0.0, 1.0);

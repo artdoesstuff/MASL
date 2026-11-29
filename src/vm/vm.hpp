@@ -15,9 +15,9 @@ public:
     static constexpr uint32_t MAX_LOCALS       = 1024;
     static constexpr uint32_t MAX_CALL_DEPTH   = 32;
     static constexpr uint32_t MAX_XFORM_DEPTH  = 32;
-    static constexpr uint32_t MAX_INSTRUCTIONS = 8000000;
-    static constexpr uint32_t MAX_CMDS         = 65536;
-    static constexpr uint32_t MAX_SEGS         = 65536;
+    static constexpr uint32_t MAX_INSTRUCTIONS = 16000000;
+    static constexpr uint32_t MAX_CMDS         = 131072;
+    static constexpr uint32_t MAX_SEGS         = 131072;
 
     static bool eval(const CompiledProgram& prog,
                      const FontAtlas& font,

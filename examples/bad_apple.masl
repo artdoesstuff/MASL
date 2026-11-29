@@ -9,7 +9,7 @@ palette {
   black:     #000000
   sky_top:   #040404
   sky_bot:   #171717
-  petal_far: #666666
+  petal_far: #727272
   petal_mid: #D9D9D9
   petal_nr:  #FFFFFF
 }
@@ -100,15 +100,15 @@ rig TreeBranch(x, y, ang, len, wid, dep, U, ox, seed) {
     if nchild == 2 {
       let o0 = -(0.28 + 0.34 * hash(seed, 11))
       let o1 =  (0.28 + 0.34 * hash(seed, 12))
-      TreeBranch(x2, y2, (ang + o0) * 0.93, len * (0.70 + 0.13 * hash(seed, 21)), wid * 0.72, dep + 1, U, ox, seed * 3.0 + 1.0)
-      TreeBranch(x2, y2, (ang + o1) * 0.93, len * (0.70 + 0.13 * hash(seed, 22)), wid * 0.72, dep + 1, U, ox, seed * 3.0 + 2.0)
+      TreeBranch(x2, y2, clamp((ang + o0) * 0.93, -1.35, 1.35), len * (0.70 + 0.13 * hash(seed, 21)), wid * 0.72, dep + 1, U, ox, seed * 3.0 + 1.0)
+      TreeBranch(x2, y2, clamp((ang + o1) * 0.93, -1.35, 1.35), len * (0.70 + 0.13 * hash(seed, 22)), wid * 0.72, dep + 1, U, ox, seed * 3.0 + 2.0)
     } else {
       let o0 = -(0.28 + 0.34 * hash(seed, 13))
       let o1 =  (-0.15 + 0.30 * hash(seed, 14))
       let o2 =  (0.28 + 0.34 * hash(seed, 15))
-      TreeBranch(x2, y2, (ang + o0) * 0.93, len * (0.70 + 0.13 * hash(seed, 23)), wid * 0.72, dep + 1, U, ox, seed * 3.0 + 1.0)
-      TreeBranch(x2, y2, (ang + o1) * 0.93, len * (0.70 + 0.13 * hash(seed, 24)), wid * 0.72, dep + 1, U, ox, seed * 3.0 + 2.0)
-      TreeBranch(x2, y2, (ang + o2) * 0.93, len * (0.70 + 0.13 * hash(seed, 25)), wid * 0.72, dep + 1, U, ox, seed * 3.0 + 3.0)
+      TreeBranch(x2, y2, clamp((ang + o0) * 0.93, -1.35, 1.35), len * (0.70 + 0.13 * hash(seed, 23)), wid * 0.72, dep + 1, U, ox, seed * 3.0 + 1.0)
+      TreeBranch(x2, y2, clamp((ang + o1) * 0.93, -1.35, 1.35), len * (0.70 + 0.13 * hash(seed, 24)), wid * 0.72, dep + 1, U, ox, seed * 3.0 + 2.0)
+      TreeBranch(x2, y2, clamp((ang + o2) * 0.93, -1.35, 1.35), len * (0.70 + 0.13 * hash(seed, 25)), wid * 0.72, dep + 1, U, ox, seed * 3.0 + 3.0)
     }
   }
 }
@@ -181,7 +181,7 @@ shot "bad_apple_mv" (228.0s) {
   let pet_wrap   = width + 40.0 * U
   let pet_shrink = 1.0 - smoothstep(218.0, 228.0, time)
 
-  layer far_petals(blur: 0.65 * U) {
+  layer far_petals(blur: 0.40 * U) {
     for i in 0..NPET {
       if hash(i, 900) < 0.42 {
         let spd  = 0.55
@@ -248,7 +248,7 @@ shot "bad_apple_mv" (228.0s) {
   }
 
   // ---- Mid petals
-  layer mid_petals(blur: 0.42 * U) {
+  layer mid_petals(blur: 0.32 * U) {
     for i in 0..NPET {
       let sel = hash(i, 900)
       if sel >= 0.42 && sel < 0.80 {
@@ -287,7 +287,7 @@ shot "bad_apple_mv" (228.0s) {
   }
 
   // ---- Near petals
-  layer near_petals(blur: 1.05 * U) {
+  layer near_petals(blur: 0.85 * U) {
     for i in 0..NPET {
       if hash(i, 900) >= 0.80 {
         let spd  = 1.9

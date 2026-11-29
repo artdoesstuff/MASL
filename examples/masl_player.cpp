@@ -488,7 +488,7 @@ void cursor_pos_callback(GLFWwindow* win, double mx, double my) {
 
 int main(int argc, char** argv) {
     fs::path script_path = "examples/showcase.masl";
-    masl_engine_t* engine = masl_create(8 * 1024 * 1024);
+    masl_engine_t* engine = masl_create(16 * 1024 * 1024);
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--var" && i + 1 < argc) {
