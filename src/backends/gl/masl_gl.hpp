@@ -23,6 +23,9 @@ public:
     void render(const FramePacket& packet);
     void blit_to_screen(uint32_t window_w, uint32_t window_h);
     bool readback_rgba(uint8_t* out_top_down_rgba);
+    bool readback_rgba_pipelined(uint8_t* out_prev_top_down_rgba,
+                                 bool start_current,
+                                 bool read_previous);
     uint32_t output_texture() const noexcept { return scene_tex_; }
 
 private:
@@ -57,7 +60,7 @@ private:
 
     struct BlendUniforms {
         int uDst = -1, uSrc = -1, uBlendMode = -1, uShadeMode = -1;
-        int uOpacity = -1, uDissolve = -1, uSwayPx = -1, uFlutterTime = -1, uOffsetX = -1, uResolution = -1;
+        int uOpacity = -1, uAlphaGain = -1, uDissolve = -1, uSwayPx = -1, uFlutterTime = -1, uOffsetX = -1, uResolution = -1;
     } blend_u_;
 
     struct PostUniforms {
@@ -84,6 +87,8 @@ private:
     uint32_t clip_fbo_    = 0, clip_tex_    = 0;
     uint32_t bloom_a_fbo_ = 0, bloom_a_tex_ = 0;
     uint32_t bloom_b_fbo_ = 0, bloom_b_tex_ = 0;
+    uint32_t pbo_[2]{};
+    uint32_t pbo_write_idx_ = 0;
 
     struct CachedLayerSlot {
         uint64_t key      = 0;

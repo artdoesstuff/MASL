@@ -16,6 +16,7 @@ struct masl_engine {
     masl::FrameArena                             arena;
     masl::FontAtlas                              font_atlas;
     masl::CompiledProgram                        program;
+    masl::CpuLayerCache                          layer_cache;
     masl::FramePacket                            packet{};
     std::string                                  last_error;
     std::unordered_map<std::string, std::string> cli_vars;
@@ -107,6 +108,7 @@ bool masl_compile_with_path(masl_engine_t* engine,
                             &engine->audio_override)) {
         return false;
     }
+    engine->layer_cache.clear();
     if (engine->program.font_path != engine->loaded_font_path) {
         if (!engine->program.font_path.empty()) {
             if (!masl::build_font_atlas_from_file(engine->program.font_path, engine->font_atlas)) {
@@ -206,7 +208,8 @@ const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {
                                     time_sec,
                                     engine->arena,
                                     engine->packet,
-                                    engine->last_error)) {
+                                    engine->last_error,
+                                    &engine->layer_cache)) {
         return nullptr;
     }
     return &engine->packet;
@@ -396,6 +399,15 @@ void masl_gl_blit_to_screen(masl_gl_renderer_t* gl, uint32_t window_w, uint32_t 
 bool masl_gl_readback_rgba(masl_gl_renderer_t* gl, uint8_t* out_top_down_rgba) {
     if (!gl || !out_top_down_rgba) return false;
     return reinterpret_cast<masl::OpenGLRenderer*>(gl)->readback_rgba(out_top_down_rgba);
+}
+
+bool masl_gl_readback_rgba_pipelined(masl_gl_renderer_t* gl,
+                                     uint8_t* out_prev_top_down_rgba,
+                                     bool start_current,
+                                     bool read_previous) {
+    if (!gl) return false;
+    return reinterpret_cast<masl::OpenGLRenderer*>(gl)->readback_rgba_pipelined(
+        out_prev_top_down_rgba, start_current, read_previous);
 }
 
 uint32_t masl_gl_get_output_texture(const masl_gl_renderer_t* gl) {

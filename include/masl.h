@@ -102,6 +102,10 @@ void                masl_gl_sync_assets(masl_gl_renderer_t* gl, const masl_engin
 void                masl_gl_render(masl_gl_renderer_t* gl, const void* frame_packet);
 void                masl_gl_blit_to_screen(masl_gl_renderer_t* gl, uint32_t window_w, uint32_t window_h);
 bool                masl_gl_readback_rgba(masl_gl_renderer_t* gl, uint8_t* out_top_down_rgba);
+bool                masl_gl_readback_rgba_pipelined(masl_gl_renderer_t* gl,
+                                                    uint8_t* out_prev_top_down_rgba,
+                                                    bool start_current,
+                                                    bool read_previous);
 uint32_t            masl_gl_get_output_texture(const masl_gl_renderer_t* gl);
 void                masl_gl_destroy(masl_gl_renderer_t* gl);
 

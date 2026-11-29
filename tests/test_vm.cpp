@@ -271,7 +271,79 @@ shot "a" (0.5s) {
         fs::remove(wav_path, ec);
     }
 
+    // 14. Test CPU-side cache:true skipping (consistent cmds & PathSegs across frames)
+    {
+        const char* cache_src = R"MASL(
+canvas 320x180 @ 10fps
+shot "c" (1.0s) {
+  layer bg(cache: true, gain: 1.6, offset_x: time * 20.0) {
+    fill(#101216)
+    path(fill: #FFF) { move_to(10, 10) quad_to(40, 5, 70, 10) close() }
+  }
+  layer fg { circle(100 + time * 10, 80, r: 12, fill: #E24A33) }
+}
+)MASL";
+        assert(masl_compile(eng, cache_src, std::strlen(cache_src)));
+        const auto* p0 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
+        assert(p0 && p0->layer_count == 2 && p0->command_count == 2 && p0->path_seg_count == 3);
+        assert(std::fabs(p0->layers[0].alpha_gain - 1.6f) < 1e-4f);
+        const auto* p1 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.5f));
+        assert(p1 && p1->layer_count == 2 && p1->command_count == 2 && p1->path_seg_count == 3);
+        assert(std::fabs(p1->layers[0].offset_x - 10.0f) < 1e-4f);
+        assert(std::fabs(p1->commands[1].geom[0] - 105.0f) < 1e-4f);
+    }
+
+    // 15. Test value-returning fn, recursion, pingpong, spring, and ease()
+    {
+        const char* fn_src = R"MASL(
+canvas 320x180 @ 10fps
+fn fact(n) {
+  if n <= 1 { return 1 }
+  return n * fact(n - 1)
+}
+shot "f" (1.0s) {
+  let x = fact(5) + pingpong(3.0, 2.0) + ease(0.5, quad_in) * 100.0
+  let y = spring(0.5, 2.0, 0.5) * 100.0
+  rect(x, y, 10, 10, fill: #FFF)
+}
+)MASL";
+        assert(masl_compile(eng, fn_src, std::strlen(fn_src)));
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
+        assert(pkt && pkt->command_count == 1);
+        // fact(5)=120, pingpong(3,2)=1, ease(0.5, quad_in)*100=25 -> 146
+        assert(std::fabs(pkt->commands[0].geom[0] - 146.0f) < 1e-3f);
+        assert(pkt->commands[0].geom[1] > 50.0f);
+    }
+
+    // 16. Test multi-line & word-wrapped text()
+    {
+        const char* txt_src = R"MASL(
+canvas 320x180 @ 10fps
+shot "t" (1.0s) {
+  text("Hello\nWorld wrap test", 160, 20, size: 20, align: center, tracking: 1.0, line_height: 1.4, max_width: 90.0, color: #FFF)
+}
+)MASL";
+        assert(masl_compile(eng, txt_src, std::strlen(txt_src)));
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
+        assert(pkt && pkt->command_count >= 14);
+        // Last glyph Y must be lower than first glyph Y due to multi-line wrapping
+        assert(pkt->commands[pkt->command_count - 1].geom[1] > pkt->commands[0].geom[1] + 20.0f);
+    }
+
+    // 17. Test 3-band audio (audio_mid, audio_high, beat)
+    {
+        const char* band_src = R"MASL(
+canvas 320x180 @ 10fps
+shot "b" (0.5s) {
+  rect(audio_mid * 10, audio_high * 10, 10 + beat * 20, 10, fill: #FFF)
+}
+)MASL";
+        assert(masl_compile(eng, band_src, std::strlen(band_src)));
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.1f));
+        assert(pkt && pkt->command_count == 1);
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 13 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 17 VM/compiler regression tests passed.\n");
     return 0;
 }

@@ -29,7 +29,7 @@ enum class TokKind {
     Plus, Minus, Star, Slash, Percent,
     Eq, EqEq, BangEq, Lt, Le, Gt, Ge,
     Bang, AmpAmp, PipePipe,
-    KwCanvas, KwPalette, KwAssets, KwImport, KwAudio, KwFont, KwVar, KwRig, KwShot, KwTransition, KwCamera,
+    KwCanvas, KwPalette, KwAssets, KwImport, KwAudio, KwFont, KwVar, KwRig, KwFn, KwReturn, KwShot, KwTransition, KwCamera,
     KwLayer, KwClip, KwPost, KwCaption, KwPath, KwKeyframes,
     KwLet, KwIf, KwElse, KwWhile, KwFor, KwIn, KwBreak, KwContinue, KwGroup,
     KwOver, KwEase
@@ -275,6 +275,8 @@ private:
         if (id == "font")       return TokKind::KwFont;
         if (id == "var")        return TokKind::KwVar;
         if (id == "rig")        return TokKind::KwRig;
+        if (id == "fn")         return TokKind::KwFn;
+        if (id == "return")     return TokKind::KwReturn;
         if (id == "shot")       return TokKind::KwShot;
         if (id == "transition") return TokKind::KwTransition;
         if (id == "camera")     return TokKind::KwCamera;
@@ -319,7 +321,8 @@ bool try_parse_float(std::string_view sv, float& out_val) {
 bool is_builtin_var(std::string_view name) {
     return name == "time" || name == "global_time" || name == "duration" ||
            name == "frame" || name == "width" || name == "height" ||
-           name == "audio_level" || name == "bass" || name == "pi";
+           name == "audio_level" || name == "bass" || name == "audio_mid" ||
+           name == "audio_high" || name == "beat" || name == "pi";
 }
 
 std::vector<std::string> split_csv_row(std::string_view line) {
@@ -504,6 +507,7 @@ private:
     std::vector<LoopContext> loop_stack_;
     uint32_t                 xform_depth_   = 0;
     uint32_t                 barrier_depth_ = 0;
+    bool                     in_fn_         = false;
 
     std::unordered_map<std::string, uint8_t>  locals_;
     uint8_t next_local_ = 0;
@@ -519,7 +523,8 @@ private:
             else if (match(TokKind::KwFont))    parse_font();
             else if (match(TokKind::KwVar))     parse_var();
             else if (match(TokKind::KwLet))     parse_top_level_let();
-            else if (match(TokKind::KwRig))     parse_rig();
+            else if (match(TokKind::KwRig))     parse_rig(false);
+            else if (match(TokKind::KwFn))      parse_rig(true);
             else if (match(TokKind::KwShot))    parse_shot(timeline_cursor);
             else error("Expected top-level declaration (canvas, palette, assets, import, audio, font, var, let, rig, or shot)");
         }
@@ -610,6 +615,12 @@ private:
     void emit_u16(uint16_t v) {
         prog_.code.push_back(uint8_t(v & 0xFF));
         prog_.code.push_back(uint8_t((v >> 8) & 0xFF));
+    }
+    void emit_u32_raw(uint32_t v) {
+        prog_.code.push_back(uint8_t((v >>  0) & 0xFF));
+        prog_.code.push_back(uint8_t((v >>  8) & 0xFF));
+        prog_.code.push_back(uint8_t((v >> 16) & 0xFF));
+        prog_.code.push_back(uint8_t((v >> 24) & 0xFF));
     }
 
     size_t emit_jump(OpCode op) {
@@ -990,9 +1001,9 @@ private:
         expect(TokKind::RBrace, "Expected '}' closing assets");
     }
 
-    void parse_rig() {
-        const Token& name = expect(TokKind::Ident, "Expected rig name");
-        expect(TokKind::LParen, "Expected '(' after rig name");
+    void parse_rig(bool is_fn) {
+        const Token& name = expect(TokKind::Ident, is_fn ? "Expected fn name" : "Expected rig name");
+        expect(TokKind::LParen, is_fn ? "Expected '(' after fn name" : "Expected '(' after rig name");
 
         locals_.clear();
         loop_stack_.clear();
@@ -1024,13 +1035,22 @@ private:
         xform_depth_   = 0;
         barrier_depth_ = 0;
 
+        bool saved_in_fn = in_fn_;
+        in_fn_ = is_fn;
+
         uint32_t entry = static_cast<uint32_t>(prog_.code.size());
         size_t rig_slot = prog_.rigs.size();
-        prog_.rigs.push_back({name.text, entry, param_count, param_count});
+        prog_.rigs.push_back({name.text, entry, param_count, param_count, is_fn});
 
         parse_block();
-        emit_op(OpCode::RET_RIG);
+        if (is_fn) {
+            emit_f32(0.0f);
+            emit_op(OpCode::RET_VAL);
+        } else {
+            emit_op(OpCode::RET_RIG);
+        }
 
+        in_fn_         = saved_in_fn;
         loop_stack_    = std::move(saved_loops);
         xform_depth_   = saved_xf;
         barrier_depth_ = saved_bar;
@@ -1135,6 +1155,17 @@ private:
     }
 
     void parse_statement() {
+        if (match(TokKind::KwReturn)) {
+            if (!in_fn_) error("'return' is only allowed inside 'fn'");
+            parse_expr();
+            emit_op(OpCode::RET_VAL);
+            return;
+        }
+        if (in_fn_ && (check(TokKind::KwCamera) || check(TokKind::KwLayer) ||
+                       check(TokKind::KwClip)   || check(TokKind::KwPost) ||
+                       check(TokKind::KwCaption)|| check(TokKind::KwPath))) {
+            error("Scene/draw blocks are not allowed inside value-returning 'fn'");
+        }
         if (match(TokKind::KwCamera))       parse_camera();
         else if (match(TokKind::KwLayer))   parse_layer();
         else if (match(TokKind::KwClip))    parse_clip();
@@ -1263,6 +1294,7 @@ private:
         uint8_t sway_slot    = alloc_temp_local();
         uint8_t flut_slot    = alloc_temp_local();
         uint8_t offx_slot    = alloc_temp_local();
+        uint8_t gain_slot    = alloc_temp_local();
 
         emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(opacity_slot);
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(blur_slot);
@@ -1270,6 +1302,7 @@ private:
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sway_slot);
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(flut_slot);
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(offx_slot);
+        emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(gain_slot);
 
         if (match(TokKind::LParen)) {
             while (!check(TokKind::RParen) && !check(TokKind::End)) {
@@ -1301,6 +1334,8 @@ private:
                     parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(flut_slot);
                 } else if (k.text == "offset_x") {
                     parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(offx_slot);
+                } else if (k.text == "gain") {
+                    parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(gain_slot);
                 } else if (k.text == "cache") {
                     const Token& b = expect(TokKind::Ident, "Expected true or false");
                     cache_flag = (b.text == "true") ? 1 : 0;
@@ -1318,17 +1353,25 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(sway_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(flut_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(offx_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(gain_slot);
         emit_op(OpCode::BEGIN_LAYER);
         emit_u16(add_str(name.text));
         emit_u8(static_cast<uint8_t>(blend));
         emit_u8(static_cast<uint8_t>(shade));
         emit_u8(cache_flag);
+        size_t end_ip_pos = prog_.code.size();
+        emit_u32_raw(0xFFFFFFFFu);
         next_local_ = opacity_slot;
 
         ++barrier_depth_;
         parse_block();
         --barrier_depth_;
 
+        uint32_t end_ip = static_cast<uint32_t>(prog_.code.size());
+        prog_.code[end_ip_pos + 0] = uint8_t((end_ip >>  0) & 0xFF);
+        prog_.code[end_ip_pos + 1] = uint8_t((end_ip >>  8) & 0xFF);
+        prog_.code[end_ip_pos + 2] = uint8_t((end_ip >> 16) & 0xFF);
+        prog_.code[end_ip_pos + 3] = uint8_t((end_ip >> 24) & 0xFF);
         emit_op(OpCode::END_LAYER);
     }
 
@@ -1713,6 +1756,7 @@ private:
 
         expect(TokKind::LParen, "Expected '(' or '=' after identifier");
 
+        if (in_fn_) error("Draw/rig statements are not allowed inside value-returning 'fn'");
         if (id.text == "fill") {
             parse_color_expr();
             expect(TokKind::RParen, "Expected ')'");
@@ -1766,6 +1810,9 @@ private:
                 if (prog_.rigs[i].name == id.text) { rig_idx = i; break; }
             }
             if (rig_idx < 0) error("Unknown command or rig: " + id.text);
+            if (prog_.rigs[rig_idx].is_fn) {
+                error("'" + id.text + "' is a value-returning fn and must be used inside an expression");
+            }
 
             uint8_t argc = 0;
             if (!check(TokKind::RParen)) {
@@ -2215,24 +2262,34 @@ private:
             tmpl_or_str_idx = add_str(raw_str);
         }
 
+        uint8_t track_slot = alloc_temp_local();
+        uint8_t lh_slot    = alloc_temp_local();
+        uint8_t maxw_slot  = alloc_temp_local();
         uint8_t size_slot  = alloc_temp_local();
         uint8_t col_slot   = alloc_temp_local();
         uint8_t align_slot = alloc_temp_local();
         uint8_t flags      = PRIM_HAS_FILL;
 
+        emit_f32(0.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(track_slot);
+        emit_f32(1.25f); emit_op(OpCode::STORE_LOCAL); emit_u8(lh_slot);
+        emit_f32(0.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(maxw_slot);
         emit_f32(24.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(size_slot);
         emit_u32(pack_rgba(255, 255, 255, 255)); emit_op(OpCode::STORE_LOCAL); emit_u8(col_slot);
         emit_f32(0.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(align_slot);
 
         while (match(TokKind::Comma)) {
-            const Token& key = expect(TokKind::Ident, "Expected text style option (size, color, align, screen)");
+            const Token& key = expect(TokKind::Ident, "Expected text style option");
             expect(TokKind::Colon, "Expected ':'");
             if (key.text == "size") {
-                parse_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(size_slot);
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(size_slot);
             } else if (key.text == "color" || key.text == "fill") {
-                parse_color_expr();
-                emit_op(OpCode::STORE_LOCAL); emit_u8(col_slot);
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(col_slot);
+            } else if (key.text == "tracking") {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(track_slot);
+            } else if (key.text == "line_height") {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(lh_slot);
+            } else if (key.text == "max_width") {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(maxw_slot);
             } else if (key.text == "align") {
                 const Token& a = expect(TokKind::Ident, "Expected left, center, or right");
                 float av = 0.0f;
@@ -2249,6 +2306,9 @@ private:
         }
         expect(TokKind::RParen, "Expected ')'");
 
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(track_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(lh_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(maxw_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(size_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(col_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(align_slot);
@@ -2840,6 +2900,15 @@ private:
                 emit_f32(float(prog_.arrays[ait->second].size()));
                 return;
             }
+            if (id.text == "ease" && match(TokKind::LParen)) {
+                parse_expr();
+                expect(TokKind::Comma, "Expected ',' in ease(t, curve)");
+                EaseType et = parse_ease_name();
+                expect(TokKind::RParen, "Expected ')' closing ease()");
+                emit_op(OpCode::EVAL_EASE);
+                emit_u8(static_cast<uint8_t>(et));
+                return;
+            }
             if (match(TokKind::LParen)) {
                 int argc = 0;
                 if (!check(TokKind::RParen)) {
@@ -2864,7 +2933,29 @@ private:
                 else if (id.text == "noise" && argc == 3)      emit_op(OpCode::NOISE3);
                 else if (id.text == "clamp" && argc == 3)      emit_op(OpCode::CLAMP);
                 else if (id.text == "smoothstep" && argc == 3) emit_op(OpCode::SMOOTHSTEP);
-                else error("Unknown function or wrong arg count: " + id.text);
+                else if (id.text == "pingpong" && argc == 2)   emit_op(OpCode::PINGPONG);
+                else if (id.text == "spring" && argc == 3)     emit_op(OpCode::SPRING);
+                else {
+                    int fn_idx = -1;
+                    for (int i = 0; i < int(prog_.rigs.size()); ++i) {
+                        if (prog_.rigs[i].name == id.text) { fn_idx = i; break; }
+                    }
+                    if (fn_idx >= 0) {
+                        if (!prog_.rigs[fn_idx].is_fn) {
+                            error("Rig '" + id.text + "' does not return a value; use 'fn' instead");
+                        }
+                        if (argc != prog_.rigs[fn_idx].param_count) {
+                            error("fn '" + id.text + "' expects " +
+                                  std::to_string(prog_.rigs[fn_idx].param_count) +
+                                  " argument(s), got " + std::to_string(argc));
+                        }
+                        emit_op(OpCode::CALL_RIG);
+                        emit_u16(static_cast<uint16_t>(fn_idx));
+                        emit_u8(static_cast<uint8_t>(argc));
+                    } else {
+                        error("Unknown function or wrong arg count: " + id.text);
+                    }
+                }
                 return;
             }
 
@@ -2886,6 +2977,9 @@ private:
             if (id.text == "height")      { emit_f32(float(prog_.height)); return; }
             if (id.text == "audio_level") { emit_op(OpCode::LOAD_AUDIO_LEVEL); return; }
             if (id.text == "bass")        { emit_op(OpCode::LOAD_AUDIO_BASS); return; }
+            if (id.text == "audio_mid")   { emit_op(OpCode::LOAD_AUDIO_MID); return; }
+            if (id.text == "audio_high")  { emit_op(OpCode::LOAD_AUDIO_HIGH); return; }
+            if (id.text == "beat")        { emit_op(OpCode::LOAD_AUDIO_BEAT); return; }
             if (id.text == "pi")          { emit_f32(3.14159265358979323846f); return; }
 
             auto it = locals_.find(id.text);

@@ -52,11 +52,11 @@
       "patterns": [
         {
           "name": "keyword.declaration.masl",
-          "match": "\\b(canvas|palette|assets|import|audio|font|var|rig|shot|transition|camera|layer|clip|post|caption|path|group|let)\\b"
+          "match": "\\b(canvas|palette|assets|import|audio|font|var|rig|fn|shot|transition|camera|layer|clip|post|caption|path|group|let)\\b"
         },
         {
           "name": "keyword.control.masl",
-          "match": "\\b(if|else|while|for|in|break|continue|over|ease|keyframes)\\b"
+          "match": "\\b(if|else|while|for|in|break|continue|return|over|ease|keyframes)\\b"
         },
         {
           "name": "constant.language.masl",
@@ -66,7 +66,7 @@
     },
     "builtins": {
       "name": "variable.language.masl",
-      "match": "\\b(time|global_time|duration|frame|width|height|audio_level|bass|pi)\\b"
+      "match": "\\b(time|global_time|duration|frame|width|height|audio_level|bass|audio_mid|audio_high|beat|pi)\\b"
     },
     "functions": {
       "patterns": [
@@ -76,7 +76,7 @@
         },
         {
           "name": "support.function.math.masl",
-          "match": "\\b(abs|sin|cos|tan|atan2|lerp|sqrt|pow|exp|floor|min|max|clamp|smoothstep|hash|noise|rand|rgb|rgba|with_alpha|mix_color|load_csv|load_json|len)\\b"
+          "match": "\\b(abs|sin|cos|tan|atan2|lerp|pingpong|spring|ease|sqrt|pow|exp|floor|min|max|clamp|smoothstep|hash|noise|rand|rgb|rgba|with_alpha|mix_color|load_csv|load_json|len)\\b"
         }
       ]
     },

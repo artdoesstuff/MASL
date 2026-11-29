@@ -6,14 +6,19 @@
 #include <GLFW/glfw3.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <deque>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -184,6 +189,8 @@ struct ExportOptions {
     bool        has_audio        = false;
     float       audio_offset_sec = 0.0f;
     bool        has_audio_offset = false;
+    bool        check_only       = false;
+    uint32_t    workers          = 0;
     uint32_t    width            = 0;
     uint32_t    height           = 0;
     float       fps              = 0.0f;
@@ -198,7 +205,8 @@ void print_usage(const char* argv0) {
         "Output Modes:\n"
         "  --png-dir <dir>       Render PNG frame sequence (default: ./out_frames)\n"
         "  --mp4 <file.mp4>      Pipe raw RGBA frames directly to FFmpeg (H.264 yuv420p)\n"
-        "  --raw-stdout          Write raw top-down RGBA8 frames to stdout\n\n"
+        "  --raw-stdout          Write raw top-down RGBA8 frames to stdout\n"
+        "  --check               Compile and validate script without rendering\n\n"
         "Render & Template Options:\n"
         "  --width <px>          Override output width\n"
         "  --height <px>         Override output height\n"
@@ -208,6 +216,7 @@ void print_usage(const char* argv0) {
         "  --audio <file>        Supply/override audio track (MP3, WAV, FLAC, OGG)\n"
         "  --audio-offset <sec>  Audio sync offset in seconds (default: 0.0)\n"
         "  --ffmpeg-bin <path>   Path to ffmpeg executable (default: ffmpeg)\n"
+        "  --workers <n>         Worker threads for PNG encoding (default: auto)\n"
         "  --var key=value       Override template variable (repeatable)\n",
         argv0);
 }
@@ -230,6 +239,10 @@ bool parse_args(int argc, char** argv, ExportOptions& opts) {
             opts.mp4_path = argv[++i];
         } else if (arg == "--raw-stdout") {
             opts.mode = ExportMode::RawStdout;
+        } else if (arg == "--check") {
+            opts.check_only = true;
+        } else if (arg == "--workers" && i + 1 < argc) {
+            opts.workers = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--width" && i + 1 < argc) {
             opts.width = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--height" && i + 1 < argc) {
@@ -310,6 +323,13 @@ int main(int argc, char** argv) {
     }
 
     masl_info_t info = masl_get_info(engine);
+    if (opts.check_only) {
+        std::printf("OK: %s (%ux%u @ %.2ffps, %.2fs, %u shots, %u assets)\n",
+                    script_path_str.c_str(), info.width, info.height,
+                    info.fps, info.total_duration_sec, info.shot_count, info.asset_count);
+        masl_destroy(engine);
+        return 0;
+    }
     const uint32_t out_w   = (opts.width > 0)  ? opts.width  : info.width;
     const uint32_t out_h   = (opts.height > 0) ? opts.height : info.height;
     const float    out_fps = (opts.fps > 0.0f) ? opts.fps    : info.fps;
@@ -414,10 +434,102 @@ int main(int argc, char** argv) {
                  frame_count, out_w, out_h, out_fps);
 
     const size_t frame_bytes = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
-    std::vector<uint8_t> top_down(frame_bytes);
+
+    uint32_t worker_count = 1;
+    if (opts.mode == ExportMode::PngSequence) {
+        uint32_t hc = std::thread::hardware_concurrency();
+        worker_count = opts.workers > 0 ? opts.workers : std::clamp(hc ? hc : 2u, 1u, 4u);
+    }
+
+    struct FrameJob {
+        uint32_t             frame_idx = 0;
+        std::vector<uint8_t> pixels;
+    };
+    std::mutex              q_mtx;
+    std::condition_variable q_cv_push;
+    std::condition_variable q_cv_pop;
+    std::deque<FrameJob>    job_queue;
+    std::vector<std::vector<uint8_t>> free_bufs;
+    bool                    producer_done = false;
+    std::atomic<bool>       write_error{false};
+    const size_t            max_queued = std::max<size_t>(4, size_t(worker_count) * 2);
+
+    auto borrow_buf = [&]() -> std::vector<uint8_t> {
+        std::unique_lock<std::mutex> lk(q_mtx);
+        q_cv_push.wait(lk, [&]() {
+            return job_queue.size() < max_queued || write_error.load();
+        });
+        if (!free_bufs.empty()) {
+            auto b = std::move(free_bufs.back());
+            free_bufs.pop_back();
+            if (b.size() != frame_bytes) b.resize(frame_bytes);
+            return b;
+        }
+        return std::vector<uint8_t>(frame_bytes);
+    };
+
+    auto enqueue_job = [&](uint32_t fidx, std::vector<uint8_t>&& buf) {
+        {
+            std::lock_guard<std::mutex> lk(q_mtx);
+            job_queue.push_back({fidx, std::move(buf)});
+        }
+        q_cv_pop.notify_one();
+    };
+
+    std::vector<std::thread> workers;
+    for (uint32_t w = 0; w < worker_count; ++w) {
+        workers.emplace_back([&]() {
+            for (;;) {
+                FrameJob job;
+                {
+                    std::unique_lock<std::mutex> lk(q_mtx);
+                    q_cv_pop.wait(lk, [&]() {
+                        return !job_queue.empty() || producer_done || write_error.load();
+                    });
+                    if (write_error.load() || (job_queue.empty() && producer_done)) {
+                        return;
+                    }
+                    job = std::move(job_queue.front());
+                    job_queue.pop_front();
+                    q_cv_push.notify_one();
+                }
+
+                if (opts.mode == ExportMode::PngSequence) {
+                    char filename[64];
+                    std::snprintf(filename, sizeof(filename), "frame_%06u.png", job.frame_idx);
+                    fs::path out_file = opts.png_dir / filename;
+                    if (!write_rgba_png(out_file, out_w, out_h, job.pixels.data())) {
+                        std::fprintf(stderr, "\n[masl_export] Failed writing %s\n",
+                                     out_file.string().c_str());
+                        write_error.store(true);
+                        q_cv_push.notify_all();
+                        q_cv_pop.notify_all();
+                        return;
+                    }
+                } else {
+                    size_t written = std::fwrite(job.pixels.data(), 1, frame_bytes, pipe_out);
+                    if (written != frame_bytes) {
+                        std::fprintf(stderr, "\n[masl_export] Pipe write failed at frame %u\n", job.frame_idx);
+                        write_error.store(true);
+                        q_cv_push.notify_all();
+                        q_cv_pop.notify_all();
+                        return;
+                    }
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(q_mtx);
+                    if (free_bufs.size() < max_queued) {
+                        free_bufs.push_back(std::move(job.pixels));
+                    }
+                }
+            }
+        });
+    }
 
     bool ok = true;
     for (uint32_t f = 0; f < frame_count; ++f) {
+        if (write_error.load()) { ok = false; break; }
         const float t = opts.start_sec + static_cast<float>(f) / out_fps;
         const void* packet = masl_eval_frame(engine, t);
         if (!packet) {
@@ -428,29 +540,21 @@ int main(int argc, char** argv) {
         }
 
         masl_gl_render(gl, packet);
-        if (!masl_gl_readback_rgba(gl, top_down.data())) {
-            std::fprintf(stderr, "\n[masl_export] Readback failed at frame %u\n", f);
-            ok = false;
-            break;
-        }
-
-        if (opts.mode == ExportMode::PngSequence) {
-            char filename[64];
-            std::snprintf(filename, sizeof(filename), "frame_%06u.png", f);
-            fs::path out_file = opts.png_dir / filename;
-            if (!write_rgba_png(out_file, out_w, out_h, top_down.data())) {
-                std::fprintf(stderr, "\n[masl_export] Failed writing %s\n",
-                             out_file.string().c_str());
+        if (f == 0) {
+            if (!masl_gl_readback_rgba_pipelined(gl, nullptr, true, false)) {
+                std::fprintf(stderr, "\n[masl_export] Async readback start failed at frame 0\n");
                 ok = false;
                 break;
             }
         } else {
-            size_t written = std::fwrite(top_down.data(), 1, frame_bytes, pipe_out);
-            if (written != frame_bytes) {
-                std::fprintf(stderr, "\n[masl_export] Pipe write failed at frame %u\n", f);
+            std::vector<uint8_t> buf = borrow_buf();
+            if (write_error.load()) { ok = false; break; }
+            if (!masl_gl_readback_rgba_pipelined(gl, buf.data(), true, true)) {
+                std::fprintf(stderr, "\n[masl_export] Pipelined readback failed at frame %u\n", f);
                 ok = false;
                 break;
             }
+            enqueue_job(f - 1, std::move(buf));
         }
 
         if (opts.mode != ExportMode::RawStdout && ((f + 1) % 30 == 0 || f + 1 == frame_count)) {
@@ -460,6 +564,24 @@ int main(int argc, char** argv) {
             std::fflush(stderr);
         }
     }
+
+    if (ok && frame_count > 0 && !write_error.load()) {
+        std::vector<uint8_t> last_buf = borrow_buf();
+        if (!masl_gl_readback_rgba_pipelined(gl, last_buf.data(), false, true)) {
+            std::fprintf(stderr, "\n[masl_export] Final PBO readback failed\n");
+            ok = false;
+        } else {
+            enqueue_job(frame_count - 1, std::move(last_buf));
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(q_mtx);
+        producer_done = true;
+    }
+    q_cv_pop.notify_all();
+    for (auto& th : workers) th.join();
+    if (write_error.load()) ok = false;
 
     if (opts.mode != ExportMode::RawStdout) {
         std::fprintf(stderr, "\n");

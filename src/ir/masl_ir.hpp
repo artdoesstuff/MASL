@@ -143,6 +143,7 @@ struct LayerSlice {
     LayerShadeMode shade_mode;
     bool           cache_static;
     uint64_t       cache_key;
+    float          alpha_gain;
 };
 
 enum class PostOpType : uint32_t {

@@ -41,19 +41,26 @@ bool analyze_audio_file(const std::string& file_path,
 
     out_track.level_env.assign(frame_count, 0.0f);
     out_track.bass_env.assign(frame_count, 0.0f);
+    out_track.mid_env.assign(frame_count, 0.0f);
+    out_track.high_env.assign(frame_count, 0.0f);
+    out_track.beat_env.assign(frame_count, 0.0f);
 
     std::vector<double>   sum_sq_lvl(frame_count, 0.0);
     std::vector<double>   sum_sq_bass(frame_count, 0.0);
+    std::vector<double>   sum_sq_mid(frame_count, 0.0);
+    std::vector<double>   sum_sq_high(frame_count, 0.0);
     std::vector<uint32_t> bucket_counts(frame_count, 0u);
 
-    // Streaming 2-pole low-pass filter (~150 Hz) + per-frame RMS accumulation
-    const float dt    = 1.0f / float(SAMPLE_RATE);
-    const float rc    = 1.0f / (2.0f * PI * 150.0f);
-    const float alpha = dt / (rc + dt);
+    // 3-band streaming crossover: bass (<150 Hz), mid (150-2000 Hz), high (>2000 Hz)
+    const float dt         = 1.0f / float(SAMPLE_RATE);
+    const float rc_bass    = 1.0f / (2.0f * PI * 150.0f);
+    const float alpha_bass = dt / (rc_bass + dt);
+    const float rc_mid     = 1.0f / (2.0f * PI * 2000.0f);
+    const float alpha_mid  = dt / (rc_mid + dt);
     const float win_half_sec = std::max(0.5f / out_track.fps, 0.02f);
 
-    float lp1 = 0.0f;
-    float lp2 = 0.0f;
+    float lp_b1 = 0.0f, lp_b2 = 0.0f;
+    float lp_m1 = 0.0f, lp_m2 = 0.0f;
     uint64_t total_samples = 0;
 
     constexpr ma_uint64 CHUNK_FRAMES = 16384;
@@ -65,9 +72,14 @@ bool analyze_audio_file(const std::string& file_path,
         if (frames_read > 0) {
             for (ma_uint64 i = 0; i < frames_read; ++i) {
                 const float s = chunk[size_t(i)];
-                lp1 += alpha * (s - lp1);
-                lp2 += alpha * (lp1 - lp2);
-                const float b = lp2;
+                lp_b1 += alpha_bass * (s - lp_b1);
+                lp_b2 += alpha_bass * (lp_b1 - lp_b2);
+                lp_m1 += alpha_mid * (s - lp_m1);
+                lp_m2 += alpha_mid * (lp_m1 - lp_m2);
+
+                const float b = lp_b2;
+                const float m = lp_m2 - lp_b2;
+                const float h = s - lp_m2;
 
                 const float t = float(total_samples + i) / float(SAMPLE_RATE);
                 const float raw_f0 = (t - win_half_sec - offset_sec) * out_track.fps - 0.5f;
@@ -78,10 +90,14 @@ bool analyze_audio_file(const std::string& file_path,
                 if (f0 <= f1) {
                     const double s2 = double(s) * double(s);
                     const double b2 = double(b) * double(b);
+                    const double m2 = double(m) * double(m);
+                    const double h2 = double(h) * double(h);
                     for (int64_t f = f0; f <= f1; ++f) {
                         const size_t idx = static_cast<size_t>(f);
                         sum_sq_lvl[idx]  += s2;
                         sum_sq_bass[idx] += b2;
+                        sum_sq_mid[idx]  += m2;
+                        sum_sq_high[idx] += h2;
                         ++bucket_counts[idx];
                     }
                 }
@@ -99,32 +115,58 @@ bool analyze_audio_file(const std::string& file_path,
         return true;
     }
 
-    float peak_level = 0.02f;
-    float peak_bass  = 0.01f;
+    float peak_lvl  = 0.02f;
+    float peak_bass = 0.01f;
+    float peak_mid  = 0.01f;
+    float peak_high = 0.005f;
     for (uint32_t f = 0; f < frame_count; ++f) {
         if (bucket_counts[f] == 0) continue;
-        const double inv_n   = 1.0 / double(bucket_counts[f]);
-        const float rms_lvl  = static_cast<float>(std::sqrt(sum_sq_lvl[f]  * inv_n));
-        const float rms_bass = static_cast<float>(std::sqrt(sum_sq_bass[f] * inv_n));
-        out_track.level_env[f] = rms_lvl;
-        out_track.bass_env[f]  = rms_bass;
-        peak_level = std::max(peak_level, rms_lvl);
-        peak_bass  = std::max(peak_bass, rms_bass);
+        const double inv_n = 1.0 / double(bucket_counts[f]);
+        const float r_lvl  = static_cast<float>(std::sqrt(sum_sq_lvl[f]  * inv_n));
+        const float r_bass = static_cast<float>(std::sqrt(sum_sq_bass[f] * inv_n));
+        const float r_mid  = static_cast<float>(std::sqrt(sum_sq_mid[f]  * inv_n));
+        const float r_high = static_cast<float>(std::sqrt(sum_sq_high[f] * inv_n));
+        out_track.level_env[f] = r_lvl;
+        out_track.bass_env[f]  = r_bass;
+        out_track.mid_env[f]   = r_mid;
+        out_track.high_env[f]  = r_high;
+        peak_lvl  = std::max(peak_lvl,  r_lvl);
+        peak_bass = std::max(peak_bass, r_bass);
+        peak_mid  = std::max(peak_mid,  r_mid);
+        peak_high = std::max(peak_high, r_high);
     }
 
-    float env_lvl  = 0.0f;
-    float env_bass = 0.0f;
-    for (uint32_t f = 0; f < frame_count; ++f) {
-        const float norm_lvl  = std::clamp(out_track.level_env[f] / peak_level, 0.0f, 1.0f);
-        const float norm_bass = std::clamp(out_track.bass_env[f]  / peak_bass,  0.0f, 1.0f);
+    float env_lvl = 0.0f, env_bass = 0.0f, env_mid = 0.0f, env_high = 0.0f;
+    float prev_bass_raw = 0.0f, prev_lvl_raw = 0.0f;
+    float beat_val = 0.0f;
+    const float beat_decay = std::exp(-(1.0f / out_track.fps) / 0.16f);
 
-        env_lvl  = (norm_lvl  > env_lvl)  ? (0.85f * norm_lvl  + 0.15f * env_lvl)
-                                          : (0.35f * norm_lvl  + 0.65f * env_lvl);
-        env_bass = (norm_bass > env_bass) ? (0.90f * norm_bass + 0.10f * env_bass)
-                                          : (0.30f * norm_bass + 0.70f * env_bass);
+    for (uint32_t f = 0; f < frame_count; ++f) {
+        const float n_lvl  = std::clamp(out_track.level_env[f] / peak_lvl,  0.0f, 1.0f);
+        const float n_bass = std::clamp(out_track.bass_env[f]  / peak_bass, 0.0f, 1.0f);
+        const float n_mid  = std::clamp(out_track.mid_env[f]   / peak_mid,  0.0f, 1.0f);
+        const float n_high = std::clamp(out_track.high_env[f]  / peak_high, 0.0f, 1.0f);
+
+        env_lvl  = (n_lvl  > env_lvl)  ? (0.85f * n_lvl  + 0.15f * env_lvl)  : (0.35f * n_lvl  + 0.65f * env_lvl);
+        env_bass = (n_bass > env_bass) ? (0.90f * n_bass + 0.10f * env_bass) : (0.30f * n_bass + 0.70f * env_bass);
+        env_mid  = (n_mid  > env_mid)  ? (0.85f * n_mid  + 0.15f * env_mid)  : (0.35f * n_mid  + 0.65f * env_mid);
+        env_high = (n_high > env_high) ? (0.90f * n_high + 0.10f * env_high) : (0.40f * n_high + 0.60f * env_high);
+
+        const float onset = std::max(0.0f, n_bass - prev_bass_raw) * 1.5f +
+                            std::max(0.0f, n_lvl  - prev_lvl_raw)  * 0.7f;
+        prev_bass_raw = n_bass;
+        prev_lvl_raw  = n_lvl;
+
+        beat_val *= beat_decay;
+        if (onset > 0.11f) {
+            beat_val = std::max(beat_val, std::clamp(onset * 2.2f, 0.0f, 1.0f));
+        }
 
         out_track.level_env[f] = std::clamp(env_lvl,  0.0f, 1.0f);
         out_track.bass_env[f]  = std::clamp(env_bass, 0.0f, 1.0f);
+        out_track.mid_env[f]   = std::clamp(env_mid,  0.0f, 1.0f);
+        out_track.high_env[f]  = std::clamp(env_high, 0.0f, 1.0f);
+        out_track.beat_env[f]  = std::clamp(beat_val, 0.0f, 1.0f);
     }
 
     return true;

@@ -19,6 +19,9 @@ enum class OpCode : uint8_t {
     LOAD_SHOT_DUR,    // []             -> push active shot duration
     LOAD_AUDIO_LEVEL, // []             -> push audio_level [0..1]
     LOAD_AUDIO_BASS,  // []             -> push bass [0..1]
+    LOAD_AUDIO_MID,   // []             -> push audio_mid [0..1]
+    LOAD_AUDIO_HIGH,  // []             -> push audio_high [0..1]
+    LOAD_AUDIO_BEAT,  // []             -> push beat [0..1]
     LOAD_ARRAY_ELEM,  // [u16 arr_idx]  -> pops index, pushes arrays[arr_idx][i]
 
     // Arithmetic & Math
@@ -29,7 +32,7 @@ enum class OpCode : uint8_t {
 
     // Comparisons & Logic
     CMP_LT, CMP_LE, CMP_GT, CMP_GE, CMP_EQ, CMP_NE,
-    NOT,
+    NOT, PINGPONG, SPRING,
 
     // Control Flow & Rigs
     JMP,             // [i16 rel_offset]
@@ -37,9 +40,11 @@ enum class OpCode : uint8_t {
     LOOP,            // [i16 neg_offset] -> decrements fuel watchdog
     CALL_RIG,        // [u16 rig_idx, u8 arg_count]
     RET_RIG,         // []
+    RET_VAL,         // [] -> pops return value and returns to caller
 
     // Animation & Transforms
     TWEEN,           // [u8 ease_id] -> pops (start, end, t0, t1), pushes eased val
+    EVAL_EASE,       // [u8 ease_id] -> pops t, pushes eased t
     KEYFRAME_EVAL,   // [u8 count, u8 ease_1 .. u8 ease_{n-1}] -> pops N*(t_i, v_i), pushes f32
     PUSH_XFORM,      // []
     POP_XFORM,       // []
@@ -114,6 +119,7 @@ struct RigDef {
     uint32_t    code_offset;
     uint8_t     param_count;
     uint8_t     local_count;
+    bool        is_fn = false;
 };
 
 struct ShotDef {
@@ -137,7 +143,10 @@ struct AudioTrackDef {
     float              fps          = 60.0f;
     float              duration_sec = 0.0f;
     std::vector<float> level_env; // Per-frame RMS loudness [0..1]
-    std::vector<float> bass_env;  // Per-frame low-pass energy [0..1]
+    std::vector<float> bass_env;  // Per-frame low-pass energy (<150Hz) [0..1]
+    std::vector<float> mid_env;   // Per-frame mid-band energy (150-2000Hz) [0..1]
+    std::vector<float> high_env;  // Per-frame high-band energy (>2000Hz) [0..1]
+    std::vector<float> beat_env;  // Per-frame onset beat pulse [0..1]
 };
 
 struct TextSegment {

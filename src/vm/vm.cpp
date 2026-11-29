@@ -272,6 +272,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                      float global_time,
                      uint32_t frame_index,
                      FrameArena& arena,
+                     CpuLayerCache* cpu_cache,
                      DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds,
                      PathSeg* segs, uint32_t& seg_count, uint32_t max_segs,
                      LayerSlice* layers, uint32_t& layer_count, uint32_t max_layers,
@@ -295,8 +296,19 @@ bool eval_shot_slice(const CompiledProgram& prog,
     const float audio_bass  = (frame_index < prog.audio.bass_env.size())
                                   ? prog.audio.bass_env[frame_index]
                                   : 0.0f;
+    const float audio_mid   = (frame_index < prog.audio.mid_env.size())
+                                  ? prog.audio.mid_env[frame_index]
+                                  : 0.0f;
+    const float audio_high  = (frame_index < prog.audio.high_env.size())
+                                  ? prog.audio.high_env[frame_index]
+                                  : 0.0f;
+    const float audio_beat  = (frame_index < prog.audio.beat_env.size())
+                                  ? prog.audio.beat_env[frame_index]
+                                  : 0.0f;
 
     bool        in_layer = false;
+    bool        layer_cache_hit = false;
+    uint32_t    layer_start_seg = 0;
     uint32_t    layer_ordinal = 0;
     PathBuilder pb{};
 
@@ -334,6 +346,12 @@ bool eval_shot_slice(const CompiledProgram& prog,
         return v;
     };
     auto read_i16 = [&]() -> int16_t { return static_cast<int16_t>(read_u16()); };
+    auto read_u32 = [&]() -> uint32_t {
+        uint32_t v = uint32_t(code[ip]) | (uint32_t(code[ip + 1]) << 8) |
+                     (uint32_t(code[ip + 2]) << 16) | (uint32_t(code[ip + 3]) << 24);
+        ip += 4;
+        return v;
+    };
 
     auto ensure_layer = [&]() -> bool {
         if (in_layer) return true;
@@ -354,6 +372,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
         L.shade_mode   = LayerShadeMode::None;
         L.cache_static = false;
         L.cache_key    = 0;
+        L.alpha_gain   = 1.0f;
+        layer_cache_hit = false;
+        layer_start_seg = seg_count;
         in_layer       = true;
         return true;
     };
@@ -392,6 +413,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::LOAD_SHOT_DUR:    if (!push(shot_dur)) return false; break;
             case OpCode::LOAD_AUDIO_LEVEL: if (!push(audio_level)) return false; break;
             case OpCode::LOAD_AUDIO_BASS:  if (!push(audio_bass)) return false; break;
+            case OpCode::LOAD_AUDIO_MID:   if (!push(audio_mid)) return false; break;
+            case OpCode::LOAD_AUDIO_HIGH:  if (!push(audio_high)) return false; break;
+            case OpCode::LOAD_AUDIO_BEAT:  if (!push(audio_beat)) return false; break;
             case OpCode::LOAD_ARRAY_ELEM: {
                 uint16_t arr_idx = read_u16();
                 int32_t  elem_i  = static_cast<int32_t>(std::floor(pop() + 0.0001f));
@@ -504,6 +528,34 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::CMP_EQ: { float b = pop(), a = pop(); push(std::fabs(a - b) < 1e-5f ? 1.0f : 0.0f); break; }
             case OpCode::CMP_NE: { float b = pop(), a = pop(); push(std::fabs(a - b) >= 1e-5f ? 1.0f : 0.0f); break; }
             case OpCode::NOT:    { push(pop() == 0.0f ? 1.0f : 0.0f); break; }
+            case OpCode::PINGPONG: {
+                float len = pop(), x = pop();
+                if (len <= 1e-6f) { push(0.0f); break; }
+                float p = 2.0f * len;
+                float m = std::fmod(x, p);
+                if (m < 0.0f) m += p;
+                push(m <= len ? m : (p - m));
+                break;
+            }
+            case OpCode::SPRING: {
+                float zeta = std::clamp(pop(), 0.01f, 2.0f);
+                float freq = std::max(pop(), 0.01f);
+                float t    = pop();
+                if (t <= 0.0f) { push(0.0f); break; }
+                float w = 2.0f * PI * freq;
+                float val = 1.0f;
+                if (zeta < 0.999f) {
+                    float sq = std::sqrt(1.0f - zeta * zeta);
+                    float wd = w * sq;
+                    float ex = std::exp(-std::min(zeta * w * t, 30.0f));
+                    val = 1.0f - ex * (std::cos(wd * t) + (zeta / sq) * std::sin(wd * t));
+                } else {
+                    float ex = std::exp(-std::min(zeta * w * t, 30.0f));
+                    val = 1.0f - ex * (1.0f + zeta * w * t);
+                }
+                push(val);
+                break;
+            }
 
             case OpCode::JMP: {
                 int16_t off = read_i16();
@@ -564,6 +616,23 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 local_base      = frame.local_base;
                 cur_local_count = frame.local_count;
                 ip = frame.return_ip;
+                break;
+            }
+            case OpCode::RET_VAL: {
+                if (csp == 0) { out_error = "Unbalanced RET_VAL"; return false; }
+                float ret_v = pop();
+                --xsp;
+                auto frame      = call_stack[--csp];
+                local_base      = frame.local_base;
+                cur_local_count = frame.local_count;
+                ip = frame.return_ip;
+                if (!push(ret_v)) return false;
+                break;
+            }
+
+            case OpCode::EVAL_EASE: {
+                auto ease = static_cast<EaseType>(read_u8());
+                push(eval_ease(ease, pop()));
                 break;
             }
 
@@ -661,6 +730,8 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 auto     blend      = static_cast<BlendMode>(read_u8());
                 auto     shade      = static_cast<LayerShadeMode>(read_u8());
                 uint8_t  cache_flag = read_u8();
+                uint32_t end_ip     = read_u32();
+                float    gain       = pop();
                 float    off_x      = pop();
                 float    flutter    = pop();
                 float    sway       = pop();
@@ -688,6 +759,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 L.offset_x     = off_x;
                 L.shade_mode   = shade;
                 L.cache_static = (cache_flag != 0);
+                L.alpha_gain   = std::max(0.0f, gain);
                 uint64_t key   = prog.compile_id * 1099511628211ull;
                 key ^= uint64_t(shot_index + 1) * 0x9e3779b97f4a7c15ull;
                 key ^= uint64_t(layer_ordinal + 1) * 0xbf58476d1ce4e5b9ull;
@@ -696,16 +768,51 @@ bool eval_shot_slice(const CompiledProgram& prog,
                     int32_t q = static_cast<int32_t>(std::llround(double(out_slice.camera.xform[ci]) * 1024.0));
                     key ^= uint64_t(static_cast<uint32_t>(q)) + 0x9e3779b97f4a7c15ull + (key << 6) + (key >> 2);
                 }
-                L.cache_key = key;
+                L.cache_key     = key;
+                layer_cache_hit = false;
+                layer_start_seg = seg_count;
                 ++layer_ordinal;
                 in_layer = true;
+
+                if (L.cache_static && cpu_cache != nullptr && end_ip > ip && end_ip <= code_size) {
+                    if (const CpuCachedLayer* cached = cpu_cache->find(key)) {
+                        const uint32_t add_c = static_cast<uint32_t>(cached->cmds.size());
+                        const uint32_t add_s = static_cast<uint32_t>(cached->segs.size());
+                        if (cmd_count + add_c <= max_cmds && seg_count + add_s <= max_segs) {
+                            const uint32_t base_s = seg_count;
+                            if (add_s > 0) {
+                                std::memcpy(segs + seg_count, cached->segs.data(), add_s * sizeof(PathSeg));
+                                seg_count += add_s;
+                            }
+                            std::memcpy(cmds + cmd_count, cached->cmds.data(), add_c * sizeof(DrawCmd));
+                            for (uint32_t k = 0; k < add_c; ++k) {
+                                DrawCmd& dc = cmds[cmd_count + k];
+                                if (dc.type == static_cast<uint32_t>(PrimType::Path)) {
+                                    dc.params[0] += float(base_s);
+                                }
+                            }
+                            cmd_count += add_c;
+                            L.has_clear   = cached->has_clear;
+                            L.clear_color = cached->clear_color;
+                            layer_cache_hit = true;
+                            ip = end_ip;
+                        }
+                    }
+                }
                 break;
             }
             case OpCode::END_LAYER: {
                 if (in_layer) {
-                    layers[layer_count].cmd_count = cmd_count - layers[layer_count].cmd_offset;
+                    LayerSlice& L = layers[layer_count];
+                    L.cmd_count = cmd_count - L.cmd_offset;
+                    if (L.cache_static && !layer_cache_hit && cpu_cache != nullptr && L.cmd_count > 0) {
+                        cpu_cache->store(L.cache_key, L.has_clear, L.clear_color,
+                                         cmds + L.cmd_offset, L.cmd_count,
+                                         segs, layer_start_seg, seg_count - layer_start_seg);
+                    }
                     ++layer_count;
                     in_layer = false;
+                    layer_cache_hit = false;
                 }
                 break;
             }
@@ -876,12 +983,16 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 float    align   = pop();
                 uint32_t color   = f32_to_u32_bits(pop());
                 float    size    = pop();
+                float    max_w   = pop();
+                float    line_h  = pop();
+                float    track   = pop();
                 float    y       = pop();
                 float    x       = pop();
                 if (!ensure_layer()) return false;
                 emit_text_glyph_cmds(font, prog.str_pool[str_idx], x, y, size, align,
                                      color, flags, xform_stack[xsp].m,
-                                     cmds, cmd_count, max_cmds);
+                                     cmds, cmd_count, max_cmds,
+                                     track, line_h, max_w);
                 break;
             }
 
@@ -890,9 +1001,12 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 uint8_t  flags    = read_u8();
                 const TextTemplate& tmpl = prog.text_templates[tmpl_idx];
 
-                float    align = pop();
-                uint32_t color = f32_to_u32_bits(pop());
-                float    size  = pop();
+                float    align  = pop();
+                uint32_t color  = f32_to_u32_bits(pop());
+                float    size   = pop();
+                float    max_w  = pop();
+                float    line_h = pop();
+                float    track  = pop();
 
                 float expr_vals[32]{};
                 const uint32_t k = std::min<uint32_t>(tmpl.expr_count, 32u);
@@ -962,7 +1076,8 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
                 emit_text_glyph_cmds(font, std::string_view(buf, pos), x, y, size, align,
                                      color, flags, xform_stack[xsp].m,
-                                     cmds, cmd_count, max_cmds);
+                                     cmds, cmd_count, max_cmds,
+                                     track, line_h, max_w);
                 break;
             }
 
@@ -1179,23 +1294,38 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
 } // namespace
 
-void emit_text_glyph_cmds(const FontAtlas& font,
-                          std::string_view text,
-                          float x, float y, float size,
-                          float align, uint32_t color, uint32_t flags,
-                          const float xform[6],
-                          DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds) noexcept {
-    if (text.empty() || size <= 0.0f) return;
-    const float total_w    = font.measure_text(text, size);
-    float       cursor_x   = x - total_w * align;
-    const float baseline_y = y + font.ascent * size;
-    uint32_t    prev_cp    = 0;
-    size_t      i          = 0;
+namespace {
 
-    while (i < text.size()) {
-        const uint32_t cp = next_utf8_cp(text, i);
+float measure_span(const FontAtlas& font, std::string_view span, float size, float tracking) noexcept {
+    if (span.empty() || size <= 0.0f) return 0.0f;
+    float total = 0.0f;
+    uint32_t prev_cp = 0;
+    size_t i = 0;
+    while (i < span.size()) {
+        const uint32_t cp = next_utf8_cp(span, i);
         if (prev_cp != 0) {
-            cursor_x += font.get_kerning(prev_cp, cp, size);
+            total += tracking + font.get_kerning(prev_cp, cp, size);
+        }
+        total += font.lookup_glyph(cp).xadvance * size;
+        prev_cp = cp;
+    }
+    return total;
+}
+
+void emit_text_line(const FontAtlas& font, std::string_view line,
+                    float x, float baseline_y, float size, float align,
+                    float tracking, uint32_t color, uint32_t flags,
+                    const float xform[6],
+                    DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds) noexcept {
+    if (line.empty()) return;
+    const float line_w = measure_span(font, line, size, tracking);
+    float cursor_x = x - line_w * align;
+    uint32_t prev_cp = 0;
+    size_t i = 0;
+    while (i < line.size()) {
+        const uint32_t cp = next_utf8_cp(line, i);
+        if (prev_cp != 0) {
+            cursor_x += tracking + font.get_kerning(prev_cp, cp, size);
         }
         const GlyphMetric& g = font.lookup_glyph(cp);
         if (g.visible && cmd_count < max_cmds) {
@@ -1219,12 +1349,70 @@ void emit_text_glyph_cmds(const FontAtlas& font,
     }
 }
 
+} // namespace
+
+void emit_text_glyph_cmds(const FontAtlas& font,
+                          std::string_view text,
+                          float x, float y, float size,
+                          float align, uint32_t color, uint32_t flags,
+                          const float xform[6],
+                          DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds,
+                          float tracking,
+                          float line_height,
+                          float max_width) noexcept {
+    if (text.empty() || size <= 0.0f) return;
+    const float lh = (line_height > 0.0f) ? line_height : 1.25f;
+    uint32_t line_idx = 0;
+    size_t pos = 0;
+
+    while (pos <= text.size()) {
+        size_t nl = text.find('\n', pos);
+        std::string_view para = (nl == std::string_view::npos)
+                                    ? text.substr(pos)
+                                    : text.substr(pos, nl - pos);
+        if (max_width <= 0.0f) {
+            emit_text_line(font, para, x, y + font.ascent * size + float(line_idx) * size * lh,
+                           size, align, tracking, color, flags, xform, cmds, cmd_count, max_cmds);
+            ++line_idx;
+        } else {
+            size_t p = 0;
+            while (p < para.size()) {
+                while (p < para.size() && para[p] == ' ') ++p;
+                if (p >= para.size()) break;
+                size_t line_start = p;
+                size_t line_end   = p;
+                while (p < para.size()) {
+                    size_t ws = p;
+                    while (ws < para.size() && para[ws] == ' ') ++ws;
+                    size_t we = ws;
+                    while (we < para.size() && para[we] != ' ') ++we;
+                    if (we == ws) { p = we; break; }
+                    std::string_view cand = para.substr(line_start, we - line_start);
+                    if (line_end > line_start && measure_span(font, cand, size, tracking) > max_width) {
+                        break;
+                    }
+                    line_end = we;
+                    p = we;
+                }
+                emit_text_line(font, para.substr(line_start, line_end - line_start),
+                               x, y + font.ascent * size + float(line_idx) * size * lh,
+                               size, align, tracking, color, flags, xform, cmds, cmd_count, max_cmds);
+                ++line_idx;
+            }
+            if (para.empty()) ++line_idx;
+        }
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+}
+
 bool VirtualMachine::eval(const CompiledProgram& prog,
                           const FontAtlas& font,
                           float time_sec,
                           FrameArena& arena,
                           FramePacket& out_packet,
-                          std::string& out_error) {
+                          std::string& out_error,
+                          CpuLayerCache* cpu_cache) {
     arena.reset();
     std::memset(&out_packet, 0, sizeof(FramePacket));
 
@@ -1300,7 +1488,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
 
     if (!eval_shot_slice(prog, font, shot_a, static_cast<uint32_t>(shot_idx),
                          out_packet.time_sec, out_packet.frame_index,
-                         arena,
+                         arena, cpu_cache,
                          cmds, cmd_count, dyn_max_cmds,
                          segs, seg_count, dyn_max_segs,
                          layers, layer_count, MAX_LAYERS,
@@ -1324,7 +1512,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             float shot_b_eval_time = shot_b.start_sec + (out_packet.time_sec - trans_start);
             if (!eval_shot_slice(prog, font, shot_b, static_cast<uint32_t>(shot_idx + 1),
                                  shot_b_eval_time, out_packet.frame_index,
-                                 arena,
+                                 arena, cpu_cache,
                                  cmds, cmd_count, dyn_max_cmds,
                                  segs, seg_count, dyn_max_segs,
                                  layers, layer_count, MAX_LAYERS,

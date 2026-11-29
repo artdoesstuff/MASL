@@ -4,6 +4,7 @@
 #include "masl_gl.hpp"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,7 +54,9 @@
     X(void, glActiveTexture, (GLenum texture)) \
     X(void, glBlendFuncSeparate, (GLenum sRGB, GLenum dRGB, GLenum sA, GLenum dA)) \
     X(void, glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei instancecount)) \
-    X(void, glGenerateMipmap, (GLenum target))
+    X(void, glGenerateMipmap, (GLenum target)) \
+    X(void*, glMapBuffer, (GLenum target, GLenum access)) \
+    X(GLboolean, glUnmapBuffer, (GLenum target))
 
   namespace masl_gl_loader {
     #define DECL_LGL(ret, name, args) typedef ret (*PFN_##name) args; static PFN_##name p_##name = nullptr;
@@ -131,6 +134,8 @@
   #define glBlendFuncSeparate   masl_gl_loader::p_glBlendFuncSeparate
   #define glDrawArraysInstanced masl_gl_loader::p_glDrawArraysInstanced
   #define glGenerateMipmap      masl_gl_loader::p_glGenerateMipmap
+  #define glMapBuffer           masl_gl_loader::p_glMapBuffer
+  #define glUnmapBuffer         masl_gl_loader::p_glUnmapBuffer
 #elif defined(_WIN32)
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
@@ -143,6 +148,9 @@
   #define GL_ARRAY_BUFFER 0x8892
   #define GL_TEXTURE_BUFFER 0x8C2A
   #define GL_STREAM_DRAW 0x88E0
+  #define GL_STREAM_READ 0x88E1
+  #define GL_PIXEL_PACK_BUFFER 0x88EB
+  #define GL_READ_ONLY 0x88B8
   #define GL_RGBA32F 0x8814
   #define GL_RGBA16F 0x881A
   #define GL_HALF_FLOAT 0x140B
@@ -200,7 +208,9 @@
     X(void, glActiveTexture, (GLenum texture)) \
     X(void, glBlendFuncSeparate, (GLenum sRGB, GLenum dRGB, GLenum sA, GLenum dA)) \
     X(void, glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei instancecount)) \
-    X(void, glGenerateMipmap, (GLenum target))
+    X(void, glGenerateMipmap, (GLenum target)) \
+    X(void*, glMapBuffer, (GLenum target, GLenum access)) \
+    X(GLboolean, glUnmapBuffer, (GLenum target))
 
   #define DECL_GL(ret, name, args) typedef ret (APIENTRY *PFN_##name) args; static PFN_##name name = nullptr;
   MASL_GL_FUNCS(DECL_GL)
@@ -927,6 +937,7 @@ uniform sampler2D uSrc;
 uniform int       uBlendMode;
 uniform int       uShadeMode;
 uniform float     uOpacity;
+uniform float     uAlphaGain;
 uniform float     uDissolve;
 uniform float     uSwayPx;
 uniform float     uFlutterTime;
@@ -1007,7 +1018,7 @@ void main() {
         if (r > uDissolve) src = vec4(0.0);
     }
 
-    float a = src.a * uOpacity;
+    float a = clamp(src.a * max(uAlphaGain, 0.0), 0.0, 1.0) * uOpacity;
     vec3 straightSrc = (src.a > 1e-4) ? max(src.rgb / src.a, vec3(0.0)) : vec3(0.0);
 
     if (uBlendMode == 6) {
@@ -1228,6 +1239,7 @@ OpenGLRenderer::OpenGLRenderer(uint32_t width, uint32_t height)
     glGenTextures(1, &cmd_tbo_tex_);
     glGenBuffers(1, &seg_tbo_buf_);
     glGenTextures(1, &seg_tbo_tex_);
+    glGenBuffers(2, pbo_);
 
     uint8_t white[4] = {255, 255, 255, 255};
     glGenTextures(1, &fallback_tex_);
@@ -1265,6 +1277,7 @@ OpenGLRenderer::~OpenGLRenderer() {
     glDeleteTextures(1, &seg_tbo_tex_);
     glDeleteBuffers(1, &seg_tbo_buf_);
     glDeleteTextures(1, &cmd_tbo_tex_);
+    if (pbo_[0] || pbo_[1]) glDeleteBuffers(2, pbo_);
     glDeleteBuffers(1, &cmd_tbo_buf_);
     glDeleteVertexArrays(1, &empty_vao_);
 }
@@ -1288,6 +1301,7 @@ void OpenGLRenderer::cache_uniform_locations() {
     blend_u_.uBlendMode   = glGetUniformLocation(blend_prog_, "uBlendMode");
     blend_u_.uShadeMode   = glGetUniformLocation(blend_prog_, "uShadeMode");
     blend_u_.uOpacity     = glGetUniformLocation(blend_prog_, "uOpacity");
+    blend_u_.uAlphaGain   = glGetUniformLocation(blend_prog_, "uAlphaGain");
     blend_u_.uDissolve    = glGetUniformLocation(blend_prog_, "uDissolve");
     blend_u_.uSwayPx      = glGetUniformLocation(blend_prog_, "uSwayPx");
     blend_u_.uFlutterTime = glGetUniformLocation(blend_prog_, "uFlutterTime");
@@ -1464,6 +1478,13 @@ void OpenGLRenderer::rebuild_targets() {
     make_fbo(width_, height_, clip_fbo_,    clip_tex_, GL_R8, GL_RED, GL_UNSIGNED_BYTE);
     make_fbo(bloom_w_, bloom_h_, bloom_a_fbo_, bloom_a_tex_);
     make_fbo(bloom_w_, bloom_h_, bloom_b_fbo_, bloom_b_tex_);
+    const GLsizeiptr pbo_bytes = static_cast<GLsizeiptr>(width_) * static_cast<GLsizeiptr>(height_) * 4;
+    for (int i = 0; i < 2; ++i) {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo_[i]);
+        glBufferData(GL_PIXEL_PACK_BUFFER, pbo_bytes, nullptr, GL_STREAM_READ);
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    pbo_write_idx_ = 0;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
@@ -1653,6 +1674,7 @@ void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
         glUniform1i(blend_u_.uBlendMode, static_cast<int>(L.blend));
         glUniform1i(blend_u_.uShadeMode, static_cast<int>(L.shade_mode));
         glUniform1f(blend_u_.uOpacity, L.opacity);
+        glUniform1f(blend_u_.uAlphaGain, L.alpha_gain);
         glUniform1f(blend_u_.uDissolve, L.dissolve);
         glUniform1f(blend_u_.uSwayPx, L.sway_px);
         glUniform1f(blend_u_.uFlutterTime, L.flutter_time);
@@ -1862,6 +1884,7 @@ void OpenGLRenderer::render(const FramePacket& pkt) {
             glUniform1i(blend_u_.uBlendMode, static_cast<int>(pkt.caption_layer.blend));
             glUniform1i(blend_u_.uShadeMode, 0);
             glUniform1f(blend_u_.uOpacity, pkt.caption_layer.opacity);
+            glUniform1f(blend_u_.uAlphaGain, 1.0f);
             glUniform1f(blend_u_.uDissolve, 1.0f);
             glUniform1f(blend_u_.uSwayPx, 0.0f);
             glUniform1f(blend_u_.uFlutterTime, 0.0f);
@@ -1886,6 +1909,7 @@ void OpenGLRenderer::render(const FramePacket& pkt) {
         glUniform1i(blend_u_.uBlendMode, static_cast<int>(pkt.hud_layer.blend));
         glUniform1i(blend_u_.uShadeMode, 0);
         glUniform1f(blend_u_.uOpacity, pkt.hud_layer.opacity);
+        glUniform1f(blend_u_.uAlphaGain, 1.0f);
         glUniform1f(blend_u_.uDissolve, 1.0f);
         glUniform1f(blend_u_.uSwayPx, 0.0f);
         glUniform1f(blend_u_.uFlutterTime, 0.0f);
@@ -1898,6 +1922,59 @@ void OpenGLRenderer::render(const FramePacket& pkt) {
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+bool OpenGLRenderer::readback_rgba_pipelined(uint8_t* out_prev_top_down_rgba,
+                                             bool start_current,
+                                             bool read_previous) {
+    if (width_ == 0 || height_ == 0) return false;
+    const size_t bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4;
+    const uint32_t cur_idx  = pbo_write_idx_ & 1u;
+    const uint32_t prev_idx = cur_idx ^ 1u;
+
+    if (start_current) {
+        glViewport(0, 0, width_, height_);
+        glBindVertexArray(empty_vao_);
+        glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+        glUseProgram(post_prog_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, scene_tex_);
+        glUniform1i(post_u_.uTex, 0);
+        glUniform2f(post_u_.uResolution, float(width_), float(height_));
+        glUniform1i(post_u_.uOp, 0);
+        glUniform1i(post_u_.uFlipY, 1);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo_[cur_idx]);
+        glReadPixels(0, 0, static_cast<GLsizei>(width_), static_cast<GLsizei>(height_),
+                     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    }
+
+    if (read_previous) {
+        if (!out_prev_top_down_rgba) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            return false;
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo_[prev_idx]);
+        const void* mapped = glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
+        if (mapped) {
+            std::memcpy(out_prev_top_down_rgba, mapped, bytes);
+            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        } else {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            return false;
+        }
+    }
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (start_current) {
+        pbo_write_idx_ ^= 1u;
+    }
+    return true;
 }
 
 bool OpenGLRenderer::readback_rgba(uint8_t* out_top_down_rgba) {
