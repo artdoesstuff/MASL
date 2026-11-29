@@ -60,7 +60,7 @@
         },
         {
           "name": "constant.language.masl",
-          "match": "\\b(true|false|transparent|normal|multiply|screen|overlay|mask|cutout|add|additive|none|tree_rim|hill_rim|left|center|right|linear|sine_in|sine_out|sine_inout|quad_in|quad_out|quad_inout|cubic_in|cubic_out|cubic_inout|quint_in|quint_out|quint_inout|back_out|back_inout|elastic_out|bounce_out|crossfade|dip_to_black|dip|wipe|slide)\\b"
+          "match": "\\b(true|false|transparent|nonzero|evenodd|round|butt|square|normal|multiply|screen|overlay|mask|cutout|add|additive|none|tree_rim|hill_rim|left|center|right|linear|sine_in|sine_out|sine_inout|quad_in|quad_out|quad_inout|cubic_in|cubic_out|cubic_inout|quint_in|quint_out|quint_inout|back_out|back_inout|elastic_out|bounce_out|crossfade|dip_to_black|dip|wipe|slide)\\b"
         }
       ]
     },
@@ -72,11 +72,11 @@
       "patterns": [
         {
           "name": "support.function.drawing.masl",
-          "match": "\\b(fill|translate|rotate|scale|rect|rounded_rect|gradient_rect|radial_gradient|circle|line|polygon|bezier|text|blit|mist|move_to|line_to|quad_to|cubic_to|close|grain|posterize|threshold|chromatic_shift|blur|letterbox|bloom|vignette|contrast)\\b"
+          "match": "\\b(fill|translate|rotate|scale|rect|rounded_rect|gradient_rect|radial_gradient|circle|line|polygon|bezier|text|blit|mist|move_to|line_to|quad_to|cubic_to|close|trace|grain|posterize|threshold|chromatic_shift|blur|letterbox|bloom|vignette|contrast)\\b"
         },
         {
           "name": "support.function.math.masl",
-          "match": "\\b(abs|sin|cos|tan|atan2|lerp|pingpong|spring|ease|sqrt|pow|exp|floor|min|max|clamp|smoothstep|hash|noise|rand|rgb|rgba|with_alpha|mix_color|load_csv|load_json|len)\\b"
+          "match": "\\b(abs|sin|cos|tan|atan|atan2|deg|rad|lerp|pingpong|spring|ease|sqrt|pow|exp|floor|min|max|clamp|smoothstep|hash|noise|rand|rgb|rgba|hsl|hsla|with_alpha|mix_color|load_csv|load_json|len|asset_width|asset_height)\\b"
         }
       ]
     },

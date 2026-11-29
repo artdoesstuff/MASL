@@ -109,14 +109,26 @@ bool masl_compile_with_path(masl_engine_t* engine,
         return false;
     }
     engine->layer_cache.clear();
-    if (engine->program.font_path != engine->loaded_font_path) {
-        if (!engine->program.font_path.empty()) {
-            if (!masl::build_font_atlas_from_file(engine->program.font_path, engine->font_atlas)) {
-                engine->last_error = "Failed to load font file: " + engine->program.font_path;
-                return false;
+    bool need_font_rebake = (engine->program.font_path != engine->loaded_font_path);
+    if (!need_font_rebake) {
+        for (const std::string& s : engine->program.str_pool) {
+            size_t i = 0;
+            while (i < s.size()) {
+                uint32_t cp = masl::next_utf8_cp(s, i);
+                if (cp >= 127u && !engine->font_atlas.has_glyph(cp)) {
+                    need_font_rebake = true;
+                    break;
+                }
             }
-        } else {
-            masl::build_default_font_atlas(engine->font_atlas);
+            if (need_font_rebake) break;
+        }
+    }
+    if (need_font_rebake) {
+        if (!masl::build_font_atlas_for_strings(engine->program.font_path,
+                                                engine->program.str_pool,
+                                                engine->font_atlas)) {
+            engine->last_error = "Failed to load font file: " + engine->program.font_path;
+            return false;
         }
         engine->loaded_font_path = engine->program.font_path;
     }

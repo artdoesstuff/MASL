@@ -190,6 +190,7 @@ struct ExportOptions {
     float       audio_offset_sec = 0.0f;
     bool        has_audio_offset = false;
     bool        check_only       = false;
+    bool        json_out         = false;
     uint32_t    workers          = 0;
     uint32_t    width            = 0;
     uint32_t    height           = 0;
@@ -206,7 +207,8 @@ void print_usage(const char* argv0) {
         "  --png-dir <dir>       Render PNG frame sequence (default: ./out_frames)\n"
         "  --mp4 <file.mp4>      Pipe raw RGBA frames directly to FFmpeg (H.264 yuv420p)\n"
         "  --raw-stdout          Write raw top-down RGBA8 frames to stdout\n"
-        "  --check               Compile and validate script without rendering\n\n"
+        "  --check               Compile and validate script without rendering\n"
+        "  --json                Emit machine-readable JSON for --check\n\n"
         "Render & Template Options:\n"
         "  --width <px>          Override output width\n"
         "  --height <px>         Override output height\n"
@@ -241,6 +243,8 @@ bool parse_args(int argc, char** argv, ExportOptions& opts) {
             opts.mode = ExportMode::RawStdout;
         } else if (arg == "--check") {
             opts.check_only = true;
+        } else if (arg == "--json") {
+            opts.json_out = true;
         } else if (arg == "--workers" && i + 1 < argc) {
             opts.workers = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--width" && i + 1 < argc) {
@@ -315,18 +319,54 @@ int main(int argc, char** argv) {
         masl_set_audio_offset(engine, opts.audio_offset_sec);
     }
 
+    auto print_json_escaped = [](const std::string& s) {
+        for (char c : s) {
+            if (c == '"') std::printf("\\\"");
+            else if (c == '\\') std::printf("\\\\");
+            else if (c == '\n') std::printf("\\n");
+            else if (c == '\r') std::printf("\\r");
+            else if (c == '\t') std::printf("\\t");
+            else std::putchar(c);
+        }
+    };
+    auto parse_err_line = [](const std::string& err) -> int {
+        if (err.rfind("Line ", 0) == 0) {
+            int n = std::atoi(err.c_str() + 5);
+            return n > 0 ? n : 1;
+        }
+        auto c1 = err.find(':');
+        if (c1 != std::string::npos) {
+            int n = std::atoi(err.c_str() + c1 + 1);
+            if (n > 0) return n;
+        }
+        return 1;
+    };
+
     std::string script_path_str = opts.script_path.string();
     if (!masl_compile_with_path(engine, src.data(), src.size(), script_path_str.c_str())) {
-        std::fprintf(stderr, "[masl_export] Compile error: %s\n", masl_get_error(engine));
+        std::string err = masl_get_error(engine) ? masl_get_error(engine) : "Compile error";
+        if (opts.check_only && opts.json_out) {
+            std::printf("{\"ok\":false,\"line\":%d,\"message\":\"", parse_err_line(err));
+            print_json_escaped(err);
+            std::printf("\"}\n");
+        } else {
+            std::fprintf(stderr, "[masl_export] Compile error: %s\n", err.c_str());
+        }
         masl_destroy(engine);
         return 1;
     }
 
     masl_info_t info = masl_get_info(engine);
     if (opts.check_only) {
-        std::printf("OK: %s (%ux%u @ %.2ffps, %.2fs, %u shots, %u assets)\n",
-                    script_path_str.c_str(), info.width, info.height,
-                    info.fps, info.total_duration_sec, info.shot_count, info.asset_count);
+        if (opts.json_out) {
+            std::printf("{\"ok\":true,\"width\":%u,\"height\":%u,\"fps\":%.4f,\"duration\":%.4f,\"shots\":%u,\"assets\":%u}\n",
+                        info.width, info.height, info.fps, info.total_duration_sec,
+                        info.shot_count, info.asset_count);
+        } else {
+            std::printf("OK: %s (%ux%u @ %.2ffps, %.2fs, %u shots, %u assets)\n",
+                        script_path_str.c_str(), info.width, info.height,
+                        info.fps, info.total_duration_sec, info.shot_count, info.asset_count);
+        }
         masl_destroy(engine);
         return 0;
     }

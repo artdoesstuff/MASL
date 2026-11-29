@@ -82,6 +82,7 @@ struct FontAtlas {
     std::vector<ExtraGlyph> extra_glyphs;
     std::vector<uint8_t>    pixels;
 
+    bool               has_glyph(uint32_t cp) const noexcept;
     const GlyphMetric& lookup_glyph(uint32_t cp) const noexcept;
     float              get_kerning(uint32_t prev_cp, uint32_t cur_cp, float size) const noexcept;
     float              measure_text(std::string_view text, float size) const noexcept;
@@ -89,5 +90,8 @@ struct FontAtlas {
 
 void build_default_font_atlas(FontAtlas& out_atlas);
 bool build_font_atlas_from_file(const std::string& path, FontAtlas& out_atlas);
+bool build_font_atlas_for_strings(const std::string& explicit_font_path,
+                                  const std::vector<std::string>& strings,
+                                  FontAtlas& out_atlas);
 
 } // namespace masl

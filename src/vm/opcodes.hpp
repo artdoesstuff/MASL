@@ -26,9 +26,9 @@ enum class OpCode : uint8_t {
 
     // Arithmetic & Math
     ADD, SUB, MUL, DIV, MOD,
-    NEG, ABS, SIN, COS, TAN, ATAN2, LERP, SQRT, POW, EXP, MIN, MAX, CLAMP, FLOOR, SMOOTHSTEP, HASH2,
+    NEG, ABS, SIN, COS, TAN, ATAN, ATAN2, LERP, SQRT, POW, EXP, MIN, MAX, CLAMP, FLOOR, SMOOTHSTEP, HASH2,
     NOISE2, NOISE3, RAND1,
-    PACK_RGBA, SCALE_ALPHA, MIX_COLOR,
+    PACK_RGBA, PACK_HSLA, SCALE_ALPHA, MIX_COLOR,
 
     // Comparisons & Logic
     CMP_LT, CMP_LE, CMP_GT, CMP_GE, CMP_EQ, CMP_NE,
@@ -53,7 +53,9 @@ enum class OpCode : uint8_t {
     SCALE,           // [] -> pops (sx, sy)
 
     // Scene, Layers & Clipping
-    SET_CAMERA,      // [] -> pops (zoom, pan_x, pan_y)
+    SET_CAMERA,      // [] -> pops (zoom, pan_x, pan_y, rot_deg, shake_amp, shake_freq)
+    ALLOC_AUX4,      // [] -> pops (x, y, z, w), pushes 1-based aux_idx
+    ALLOC_GRAD_STOPS,// [u8 count] -> pops count*(color, pos), pushes 0-based aux_idx
     BEGIN_LAYER,     // [u16 str_idx, u8 blend_mode, u8 shade_mode, u8 cache_flag] -> pops (opacity, blur, dissolve, sway, flutter, offset_x)
     END_LAYER,       // []
     CLEAR_LAYER,     // [] -> pops (rgba_u32)
@@ -82,6 +84,7 @@ enum class OpCode : uint8_t {
     // Post-Processing & Captions
     POST_OP,         // [u8 post_op_type] -> pops (color_u32, p0, p1, p2, p3)
     CAPTION,         // [u16 str_idx] -> pops (t0, t1)
+    TRACE,           // [u16 str_idx] -> pops f32 and logs on frame 0
 
     HALT
 };
@@ -135,6 +138,8 @@ struct AssetDef {
     std::string name;
     uint32_t    slot_id;
     std::string file_path;
+    uint32_t    width  = 0;
+    uint32_t    height = 0;
 };
 
 struct AudioTrackDef {

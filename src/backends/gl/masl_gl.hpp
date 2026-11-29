@@ -39,6 +39,8 @@ private:
     uint32_t cmd_tbo_tex_           = 0;
     uint32_t seg_tbo_buf_           = 0;
     uint32_t seg_tbo_tex_           = 0;
+    uint32_t aux_tbo_buf_           = 0;
+    uint32_t aux_tbo_tex_           = 0;
     uint32_t font_tex_              = 0;
     uint64_t uploaded_font_version_ = 0;
     bool     font_is_sdf_           = false;
@@ -53,7 +55,7 @@ private:
     uint32_t shade_prog_ = 0;
 
     struct SdfUniforms {
-        int uCommands = -1, uFontAtlas = -1, uFontIsSdf = -1, uPathSegs = -1, uBlitTex = -1;
+        int uCommands = -1, uFontAtlas = -1, uFontIsSdf = -1, uPathSegs = -1, uAuxBuf = -1, uBlitTex = -1;
         int uClipTex = -1, uHasClip = -1, uIsClipPass = -1;
         int uResolution = -1, uCamRow0 = -1, uCamRow1 = -1, uBaseInstance = -1;
     } sdf_u_;

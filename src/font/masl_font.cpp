@@ -4,6 +4,7 @@
 #include "masl_font.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -69,17 +70,8 @@ constexpr uint8_t kFallbackFont8x8[95][8] = {
 };
 
 constexpr uint32_t kExtraPunctuation[] = {
-    0x2013u, // en-dash
-    0x2014u, // em-dash
-    0x2018u, // left single quote
-    0x2019u, // right single quote
-    0x201Cu, // left double quote
-    0x201Du, // right double quote
-    0x2022u, // bullet
-    0x2026u, // ellipsis
-    0x20ACu, // euro
-    0x2190u, // left arrow
-    0x2192u  // right arrow
+    0x2013u, 0x2014u, 0x2018u, 0x2019u, 0x201Cu, 0x201Du,
+    0x2022u, 0x2026u, 0x20ACu, 0x2190u, 0x2192u
 };
 
 std::string get_env_str(const char* name) {
@@ -115,7 +107,7 @@ bool read_binary_file(const fs::path& path, std::vector<uint8_t>& out_bytes) {
     return f.read(reinterpret_cast<char*>(out_bytes.data()), sz).good();
 }
 
-std::vector<fs::path> collect_font_candidates() {
+std::vector<fs::path> collect_font_candidates(bool prefer_cjk) {
     std::vector<fs::path> candidates;
 
     std::string override_font = get_env_str("MASL_FONT_PATH");
@@ -127,38 +119,56 @@ std::vector<fs::path> collect_font_candidates() {
     std::string windir = get_env_str("WINDIR");
     if (windir.empty()) windir = "C:/Windows";
     fs::path win_fonts = fs::path(windir) / "Fonts";
+    if (prefer_cjk) {
+        candidates.push_back(win_fonts / "YuGothB.ttc");
+        candidates.push_back(win_fonts / "YuGothM.ttc");
+        candidates.push_back(win_fonts / "meiryo.ttc");
+        candidates.push_back(win_fonts / "msgothic.ttc");
+    }
     candidates.push_back(win_fonts / "segoeui.ttf");
     candidates.push_back(win_fonts / "arial.ttf");
     candidates.push_back(win_fonts / "calibri.ttf");
-    candidates.push_back(win_fonts / "tahoma.ttf");
-    candidates.push_back(win_fonts / "verdana.ttf");
-    candidates.push_back(win_fonts / "consola.ttf");
 #elif defined(__APPLE__)
+    if (prefer_cjk) {
+        candidates.emplace_back("/System/Library/Fonts/Hiragino Sans GB.ttc");
+        candidates.emplace_back("/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc");
+        candidates.emplace_back("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc");
+        candidates.emplace_back("/System/Library/Fonts/Supplemental/Osaka.ttf");
+    }
     candidates.emplace_back("/System/Library/Fonts/Supplemental/Arial.ttf");
-    candidates.emplace_back("/System/Library/Fonts/Supplemental/Verdana.ttf");
     candidates.emplace_back("/Library/Fonts/Arial.ttf");
     candidates.emplace_back("/System/Library/Fonts/SFNS.ttf");
     candidates.emplace_back("/System/Library/Fonts/Helvetica.ttc");
-    candidates.emplace_back("/System/Library/Fonts/Geneva.ttf");
-    candidates.emplace_back("/System/Library/Fonts/Monaco.ttf");
 #else
+    if (prefer_cjk) {
+        candidates.emplace_back("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc");
+        candidates.emplace_back("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc");
+        candidates.emplace_back("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc");
+        candidates.emplace_back("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc");
+        candidates.emplace_back("/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc");
+        candidates.emplace_back("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc");
+        candidates.emplace_back("/usr/share/fonts/truetype/noto/NotoSansJP-Bold.ttf");
+        candidates.emplace_back("/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf");
+        candidates.emplace_back("/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf");
+        candidates.emplace_back("/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf");
+        candidates.emplace_back("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf");
+        candidates.emplace_back("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf");
+    }
     candidates.emplace_back("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
     candidates.emplace_back("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
-    candidates.emplace_back("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf");
     candidates.emplace_back("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf");
     candidates.emplace_back("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf");
-    candidates.emplace_back("/usr/share/fonts/truetype/freefont/FreeSans.ttf");
     candidates.emplace_back("/usr/share/fonts/TTF/DejaVuSans.ttf");
-    candidates.emplace_back("/usr/share/fonts/dejavu/DejaVuSans.ttf");
     candidates.emplace_back("/usr/share/fonts/noto/NotoSans-Regular.ttf");
-    candidates.emplace_back("/usr/share/fonts/liberation/LiberationSans-Regular.ttf");
-    candidates.emplace_back("/usr/share/fonts/gnu-free/FreeSans.ttf");
 #endif
 
     return candidates;
 }
 
-bool try_bake_ttf(const fs::path& font_path, FontAtlas& out_atlas) {
+bool try_bake_ttf(const fs::path& font_path,
+                  const std::vector<uint32_t>& extra_cps,
+                  uint32_t probe_cp,
+                  FontAtlas& out_atlas) {
     std::error_code ec;
     if (!fs::is_regular_file(font_path, ec)) return false;
 
@@ -176,17 +186,21 @@ bool try_bake_ttf(const fs::path& font_path, FontAtlas& out_atlas) {
     if (stbtt_FindGlyphIndex(&font, 'A') == 0 || stbtt_FindGlyphIndex(&font, '0') == 0) {
         return false;
     }
+    if (probe_cp != 0 && stbtt_FindGlyphIndex(&font, int(probe_cp)) == 0) {
+        return false;
+    }
 
     int asc = 0, desc = 0, lgap = 0;
     stbtt_GetFontVMetrics(&font, &asc, &desc, &lgap);
     const float unit_scale = stbtt_ScaleForPixelHeight(&font, 1.0f);
     if (unit_scale <= 0.0f) return false;
 
-    constexpr float    BAKE_PX = 64.0f;
-    constexpr int      SDF_PAD = 6;
-    constexpr uint32_t ATLAS_W = 1024;
-    constexpr uint32_t ATLAS_H = 1024;
-    constexpr uint32_t GUTTER  = 2;
+    const bool large_atlas = (extra_cps.size() > 75);
+    const float    BAKE_PX = large_atlas ? 56.0f : 64.0f;
+    constexpr int  SDF_PAD = 6;
+    const uint32_t ATLAS_W = large_atlas ? 2048u : 1024u;
+    const uint32_t ATLAS_H = large_atlas ? 2048u : 1024u;
+    constexpr uint32_t GUTTER = 2;
 
     const float bake_scale = stbtt_ScaleForPixelHeight(&font, BAKE_PX);
 
@@ -249,23 +263,22 @@ bool try_bake_ttf(const fs::path& font_path, FontAtlas& out_atlas) {
         bake_glyph(int(FontAtlas::FIRST_CHAR + i), out_atlas.glyphs[i]);
     }
 
-    for (uint32_t cp = 160; cp <= 255; ++cp) {
-        if (stbtt_FindGlyphIndex(&font, int(cp)) == 0) continue;
-        ExtraGlyph eg{};
-        eg.cp = cp;
-        bake_glyph(int(cp), eg.metric);
-        out_atlas.extra_glyphs.push_back(eg);
+    std::vector<uint32_t> merged = extra_cps;
+    for (uint32_t cp : kExtraPunctuation) merged.push_back(cp);
+    if (extra_cps.empty()) {
+        for (uint32_t cp = 160; cp <= 255; ++cp) merged.push_back(cp);
     }
-    for (uint32_t cp : kExtraPunctuation) {
-        if (stbtt_FindGlyphIndex(&font, int(cp)) == 0) continue;
-        ExtraGlyph eg{};
-        eg.cp = cp;
-        bake_glyph(int(cp), eg.metric);
-        out_atlas.extra_glyphs.push_back(eg);
-    }
+    std::sort(merged.begin(), merged.end());
+    merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
 
-    std::sort(out_atlas.extra_glyphs.begin(), out_atlas.extra_glyphs.end(),
-              [](const ExtraGlyph& a, const ExtraGlyph& b) { return a.cp < b.cp; });
+    for (uint32_t cp : merged) {
+        if (cp >= FontAtlas::FIRST_CHAR && cp < FontAtlas::FIRST_CHAR + FontAtlas::CHAR_COUNT) continue;
+        if (stbtt_FindGlyphIndex(&font, int(cp)) == 0) continue;
+        ExtraGlyph eg{};
+        eg.cp = cp;
+        bake_glyph(int(cp), eg.metric);
+        out_atlas.extra_glyphs.push_back(eg);
+    }
 
     for (uint32_t a = 0; a < FontAtlas::CHAR_COUNT; ++a) {
         for (uint32_t b = 0; b < FontAtlas::CHAR_COUNT; ++b) {
@@ -280,7 +293,9 @@ bool try_bake_ttf(const fs::path& font_path, FontAtlas& out_atlas) {
     return true;
 }
 
-bool try_scan_system_font_dirs(FontAtlas& out_atlas) {
+bool try_scan_system_font_dirs(const std::vector<uint32_t>& extra_cps,
+                               uint32_t probe_cp,
+                               FontAtlas& out_atlas) {
     std::vector<fs::path> dirs;
 #if defined(_WIN32)
     std::string windir = get_env_str("WINDIR");
@@ -300,7 +315,7 @@ bool try_scan_system_font_dirs(FontAtlas& out_atlas) {
 
     std::error_code ec;
     size_t scanned = 0;
-    constexpr size_t MAX_SCAN = 2000;
+    constexpr size_t MAX_SCAN = 3000;
 
     for (const fs::path& root : dirs) {
         if (!fs::exists(root, ec)) continue;
@@ -312,13 +327,13 @@ bool try_scan_system_font_dirs(FontAtlas& out_atlas) {
             ++scanned;
             if (!it->is_regular_file(ec)) continue;
             std::string ext = to_lower_ascii(it->path().extension().string());
-            if (ext == ".ttf" || ext == ".ttc") {
+            if (ext == ".ttf" || ext == ".ttc" || ext == ".otf") {
                 std::string fname = to_lower_ascii(it->path().filename().string());
                 if (fname.find("emoji") != std::string::npos ||
                     fname.find("symbol") != std::string::npos) {
                     continue;
                 }
-                if (try_bake_ttf(it->path(), out_atlas)) {
+                if (try_bake_ttf(it->path(), extra_cps, probe_cp, out_atlas)) {
                     return true;
                 }
             }
@@ -371,6 +386,15 @@ void build_fallback_font_atlas(FontAtlas& out_atlas) {
 
 } // namespace
 
+bool FontAtlas::has_glyph(uint32_t cp) const noexcept {
+    if (cp < FIRST_CHAR) return true;
+    if (cp < FIRST_CHAR + CHAR_COUNT) return true;
+    auto it = std::lower_bound(
+        extra_glyphs.begin(), extra_glyphs.end(), cp,
+        [](const ExtraGlyph& g, uint32_t key) { return g.cp < key; });
+    return (it != extra_glyphs.end() && it->cp == cp);
+}
+
 const GlyphMetric& FontAtlas::lookup_glyph(uint32_t cp) const noexcept {
     if (cp >= FIRST_CHAR && cp < FIRST_CHAR + CHAR_COUNT) {
         return glyphs[cp - FIRST_CHAR];
@@ -413,13 +437,13 @@ float FontAtlas::measure_text(std::string_view text, float size) const noexcept 
 
 void build_default_font_atlas(FontAtlas& out_atlas) {
     const uint64_t next_ver = out_atlas.version + 1;
-    for (const fs::path& candidate : collect_font_candidates()) {
-        if (try_bake_ttf(candidate, out_atlas)) {
+    for (const fs::path& candidate : collect_font_candidates(false)) {
+        if (try_bake_ttf(candidate, {}, 0, out_atlas)) {
             out_atlas.version = next_ver;
             return;
         }
     }
-    if (try_scan_system_font_dirs(out_atlas)) {
+    if (try_scan_system_font_dirs({}, 0, out_atlas)) {
         out_atlas.version = next_ver;
         return;
     }
@@ -428,13 +452,69 @@ void build_default_font_atlas(FontAtlas& out_atlas) {
 }
 
 bool build_font_atlas_from_file(const std::string& path, FontAtlas& out_atlas) {
-    if (path.empty()) return false;
+    return build_font_atlas_for_strings(path, {}, out_atlas);
+}
+
+bool build_font_atlas_for_strings(const std::string& explicit_font_path,
+                                  const std::vector<std::string>& strings,
+                                  FontAtlas& out_atlas) {
+    std::vector<uint32_t> extra_cps;
+    uint32_t cjk_probe = 0;
+    for (const std::string& s : strings) {
+        size_t i = 0;
+        while (i < s.size()) {
+            uint32_t cp = next_utf8_cp(s, i);
+            if (cp >= 127u) {
+                extra_cps.push_back(cp);
+                if (cjk_probe == 0 && cp >= 0x2E80u) {
+                    cjk_probe = cp;
+                }
+            }
+        }
+    }
+    std::sort(extra_cps.begin(), extra_cps.end());
+    extra_cps.erase(std::unique(extra_cps.begin(), extra_cps.end()), extra_cps.end());
+
     const uint64_t next_ver = out_atlas.version + 1;
-    if (try_bake_ttf(fs::path(path), out_atlas)) {
+
+    if (!explicit_font_path.empty()) {
+        if (try_bake_ttf(fs::path(explicit_font_path), extra_cps, 0, out_atlas)) {
+            out_atlas.version = next_ver;
+            return true;
+        }
+        return false;
+    }
+
+    if (cjk_probe != 0) {
+        for (const fs::path& candidate : collect_font_candidates(true)) {
+            if (try_bake_ttf(candidate, extra_cps, cjk_probe, out_atlas)) {
+                out_atlas.version = next_ver;
+                return true;
+            }
+        }
+        if (try_scan_system_font_dirs(extra_cps, cjk_probe, out_atlas)) {
+            out_atlas.version = next_ver;
+            return true;
+        }
+        std::fprintf(stderr,
+                     "[MASL Font] Warning: no CJK/Japanese system font found for U+%04X; "
+                     "set MASL_FONT_PATH or add `font \"path/to/font.ttf\"`.\n",
+                     cjk_probe);
+    }
+
+    for (const fs::path& candidate : collect_font_candidates(false)) {
+        if (try_bake_ttf(candidate, extra_cps, 0, out_atlas)) {
+            out_atlas.version = next_ver;
+            return true;
+        }
+    }
+    if (try_scan_system_font_dirs(extra_cps, 0, out_atlas)) {
         out_atlas.version = next_ver;
         return true;
     }
-    return false;
+    build_fallback_font_atlas(out_atlas);
+    out_atlas.version = next_ver;
+    return true;
 }
 
 } // namespace masl

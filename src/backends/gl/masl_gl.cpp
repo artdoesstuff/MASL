@@ -171,6 +171,7 @@
   #define GL_TEXTURE2 0x84C2
   #define GL_TEXTURE3 0x84C3
   #define GL_TEXTURE4 0x84C4
+  #define GL_TEXTURE5 0x84C5
 
   #define MASL_GL_FUNCS(X) \
     X(void, glGenVertexArrays, (GLsizei n, GLuint* arrays)) \
@@ -293,6 +294,7 @@ void main() {
 const char* kSdfPrimVS = R"GLSL(
 #version 330 core
 uniform samplerBuffer uCommands;
+uniform samplerBuffer uAuxBuf;
 uniform int           uBaseInstance;
 uniform vec2          uResolution;
 uniform vec4          uCamRow0;
@@ -341,6 +343,15 @@ void main() {
 
     float fpad = (vFeather > 1.05) ? (vFeather * 0.55) : 1.0;
     float pad  = t4.y * 0.5 + fpad + 3.0;
+    uint  shIdx = (vFlags >> 16u) & 0xFFFFu;
+    vec2  shMinExtra = vec2(0.0);
+    vec2  shMaxExtra = vec2(0.0);
+    if (shIdx > 0u) {
+        vec4 sh = texelFetch(uAuxBuf, int(shIdx - 1u));
+        float sPad = max(sh.z, 0.0) * 1.5 + 4.0;
+        shMinExtra = min(vec2(0.0), sh.xy) - vec2(sPad);
+        shMaxExtra = max(vec2(0.0), sh.xy) + vec2(sPad);
+    }
     vec2 bmin, bmax;
     if (vType == 1u || vType == 2u) {
         bmin = t3.xy - vec2(pad);
@@ -359,6 +370,8 @@ void main() {
         bmax = max(t3.xy, t3.zw) + vec2(pad);
     }
 
+    bmin += shMinExtra;
+    bmax += shMaxExtra;
     vec2 corner = vec2((gl_VertexID & 1) != 0 ? bmax.x : bmin.x,
                        (gl_VertexID & 2) != 0 ? bmax.y : bmin.y);
     vLocalPos = corner;
@@ -370,7 +383,8 @@ void main() {
     vec2 world = apply_affine(rigR0, rigR1, corner);
     vec2 screen = ((vFlags & 4u) != 0u) ? world : apply_affine(uCamRow0, uCamRow1, world);
 
-    float sx = length(vec2(rigR0.x, rigR1.x)) * (((vFlags & 4u) != 0u) ? 1.0 : uCamRow0.x);
+    float camScale = ((vFlags & 4u) != 0u) ? 1.0 : length(vec2(uCamRow0.x, uCamRow1.x));
+    float sx = length(vec2(rigR0.x, rigR1.x)) * camScale;
     vPixelScale = max(sx, 0.001);
 
     vec2 ndc = vec2((screen.x / uResolution.x) * 2.0 - 1.0,
@@ -385,6 +399,7 @@ uniform sampler2D     uFontAtlas;
 uniform int           uFontIsSdf;
 uniform sampler2D     uBlitTex;
 uniform samplerBuffer uPathSegs;
+uniform samplerBuffer uAuxBuf;
 uniform sampler2D     uClipTex;
 uniform int           uHasClip;
 uniform int           uIsClipPass;
@@ -441,10 +456,53 @@ float sd_rounded_box(vec2 p, vec2 b, float r) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
+vec4 unpack_rgba8_fs(uint c) {
+    return vec4(float((c >>  0u) & 255u),
+                float((c >>  8u) & 255u),
+                float((c >> 16u) & 255u),
+                float((c >> 24u) & 255u)) / 255.0;
+}
+
+vec4 eval_multi_grad(float gt, uint packedDesc) {
+    int start = int(packedDesc & 0xFFFFu);
+    int cnt   = int((packedDesc >> 16u) & 0xFFFFu);
+    vec4 s0 = texelFetch(uAuxBuf, start);
+    vec4 c0 = unpack_rgba8_fs(floatBitsToUint(s0.y));
+    if (gt <= s0.x || cnt <= 1) return c0;
+    for (int i = 1; i < cnt; ++i) {
+        vec4 s1 = texelFetch(uAuxBuf, start + i);
+        vec4 c1 = unpack_rgba8_fs(floatBitsToUint(s1.y));
+        if (gt <= s1.x || i + 1 == cnt) {
+            float u = clamp((gt - s0.x) / max(s1.x - s0.x, 1e-5), 0.0, 1.0);
+            vec4 p0 = vec4(c0.rgb * c0.a, c0.a);
+            vec4 p1 = vec4(c1.rgb * c1.a, c1.a);
+            vec4 pm = mix(p0, p1, u);
+            return (pm.a > 1e-5) ? vec4(pm.rgb / pm.a, pm.a) : vec4(0.0);
+        }
+        s0 = s1; c0 = c1;
+    }
+    return c0;
+}
+
 float sd_segment(vec2 p, vec2 a, vec2 b) {
     vec2 pa = p - a, ba = b - a;
     float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
     return length(pa - ba * h);
+}
+
+float sd_capped_segment(vec2 p, vec2 a, vec2 b, float halfW, uint flags) {
+    if ((flags & (4096u | 8192u)) == 0u) {
+        return sd_segment(p, a, b) - halfW;
+    }
+    vec2 ba = b - a;
+    float L = length(ba);
+    if (L < 1e-5) return length(p - a) - halfW;
+    vec2 dir = ba / L;
+    vec2 rel = p - 0.5 * (a + b);
+    float ext = ((flags & 8192u) != 0u) ? halfW : 0.0;
+    vec2 d2 = vec2(abs(dot(rel, dir)) - (L * 0.5 + ext),
+                   abs(dot(rel, vec2(-dir.y, dir.x))) - halfW);
+    return length(max(d2, 0.0)) + min(max(d2.x, d2.y), 0.0);
 }
 
 float sd_bezier(vec2 pos, vec2 A, vec2 B, vec2 C) {
@@ -546,7 +604,15 @@ vec4 eval_prim() {
     }
 
     if (vType == 6u) {
-        return texture(uBlitTex, vUV) * vFillCol;
+        vec4 texCol = texture(uBlitTex, vUV) * vFillCol;
+        if (vFeather > 0.01) {
+            float aaBlit = 1.0 / vPixelScale;
+            vec2 hs = vGeom.zw * 0.5;
+            float rB = min(vFeather, min(hs.x, hs.y));
+            float dB = sd_rounded_box(vLocalPos - (vGeom.xy + hs), hs, rB);
+            texCol.a *= (1.0 - smoothstep(-aaBlit * 0.5, aaBlit * 0.5, dB));
+        }
+        return texCol;
     }
 
     float aa = (vFeather > 1.05) ? vFeather : (1.0 / vPixelScale);
@@ -581,10 +647,15 @@ vec4 eval_prim() {
             float span = abs(dir.x) * halfSize.x + abs(dir.y) * halfSize.y;
             float gt = clamp((dot(vLocalPos - center, dir) + span) / max(2.0 * span, 1e-4), 0.0, 1.0);
             gt = pow(gt, max(vParams.x, 0.01));
-            vec4 p0 = vec4(vFillCol.rgb * vFillCol.a, vFillCol.a);
-            vec4 p1 = vec4(vStrokeCol.rgb * vStrokeCol.a, vStrokeCol.a);
-            vec4 pm = mix(p0, p1, gt);
-            vec4 gCol = (pm.a > 1e-5) ? vec4(pm.rgb / pm.a, pm.a) : vec4(0.0);
+            vec4 gCol;
+            if ((vFlags & 512u) != 0u) {
+                gCol = eval_multi_grad(gt, vAssetId);
+            } else {
+                vec4 p0 = vec4(vFillCol.rgb * vFillCol.a, vFillCol.a);
+                vec4 p1 = vec4(vStrokeCol.rgb * vStrokeCol.a, vStrokeCol.a);
+                vec4 pm = mix(p0, p1, gt);
+                gCol = (pm.a > 1e-5) ? vec4(pm.rgb / pm.a, pm.a) : vec4(0.0);
+            }
             float fillAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
             return vec4(gCol.rgb, gCol.a * fillAlpha);
         }
@@ -593,10 +664,15 @@ vec4 eval_prim() {
         if ((vFlags & 128u) != 0u) {
             float dist = length(vLocalPos - vGeom.xy);
             float gt = pow(clamp(dist / max(vGeom.z, 1e-4), 0.0, 1.0), max(vParams.z, 0.01));
-            vec4 p0 = vec4(vFillCol.rgb * vFillCol.a, vFillCol.a);
-            vec4 p1 = vec4(vStrokeCol.rgb * vStrokeCol.a, vStrokeCol.a);
-            vec4 pm = mix(p0, p1, gt);
-            vec4 gCol = (pm.a > 1e-5) ? vec4(pm.rgb / pm.a, pm.a) : vec4(0.0);
+            vec4 gCol;
+            if ((vFlags & 512u) != 0u) {
+                gCol = eval_multi_grad(gt, vAssetId);
+            } else {
+                vec4 p0 = vec4(vFillCol.rgb * vFillCol.a, vFillCol.a);
+                vec4 p1 = vec4(vStrokeCol.rgb * vStrokeCol.a, vStrokeCol.a);
+                vec4 pm = mix(p0, p1, gt);
+                gCol = (pm.a > 1e-5) ? vec4(pm.rgb / pm.a, pm.a) : vec4(0.0);
+            }
             float fillAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
             return vec4(gCol.rgb, gCol.a * fillAlpha);
         }
@@ -609,7 +685,7 @@ vec4 eval_prim() {
             ta = mix(a, b, tr.x);
             tb = mix(a, b, tr.y);
         }
-        d = sd_segment(vLocalPos, ta, tb) - vParams.y * 0.5;
+        d = sd_capped_segment(vLocalPos, ta, tb, vParams.y * 0.5, vFlags);
         if ((vFlags & 256u) != 0u) {
             vec2 ba = b - a;
             float len = length(ba);
@@ -644,8 +720,9 @@ vec4 eval_prim() {
                 }
             }
         }
-        if ((vFlags & 1u) != 0u && wn != 0) {
-            d = -d;
+        if ((vFlags & 1u) != 0u) {
+            bool isIn = ((vFlags & 2048u) != 0u) ? ((wn & 1) != 0) : (wn != 0);
+            if (isIn) d = -d;
         }
     }
 
@@ -729,7 +806,7 @@ vec4 eval_prim() {
                     } else {
                         vec2 pA = mix(p0, p2, u0);
                         vec2 pB = mix(p0, p2, u1);
-                        float ds = sd_segment(vLocalPos, pA, pB) - halfW;
+                        float ds = sd_capped_segment(vLocalPos, pA, pB, halfW, vFlags);
                         if ((vFlags & 256u) != 0u) {
                             vec2 ba = p2 - p0;
                             float tSeg = clamp(dot(vLocalPos - p0, ba) / max(dot(ba, ba), 1e-6), u0, u1);
@@ -753,8 +830,68 @@ vec4 eval_prim() {
     return col;
 }
 
+float eval_shadow_sdf(vec2 sp) {
+    if (vType == 1u || vType == 2u || vType == 6u) {
+        vec2 hs = vGeom.zw * 0.5;
+        float r = (vType == 2u) ? min(vParams.w > 0.0 ? vParams.w : vParams.x, min(hs.x, hs.y))
+                : ((vType == 6u) ? min(vFeather, min(hs.x, hs.y)) : 0.0);
+        return sd_rounded_box(sp - (vGeom.xy + hs), hs, r);
+    } else if (vType == 3u) {
+        return length(sp - vGeom.xy) - vGeom.z;
+    } else if (vType == 4u) {
+        return sd_capped_segment(sp, vGeom.xy, vGeom.zw, vParams.y * 0.5, vFlags);
+    } else if (vType == 7u) {
+        int segStart = int(vParams.x + 0.5);
+        int segCount = int(vParams.z + 0.5);
+        float d = 1e5;
+        int wn = 0;
+        for (int i = 0; i < segCount; ++i) {
+            int idx = (segStart + i) * 2;
+            vec4 s0 = texelFetch(uPathSegs, idx + 0);
+            vec4 s1 = texelFetch(uPathSegs, idx + 1);
+            vec2 p0 = s0.xy, p1 = s0.zw, p2 = s1.xy;
+            if (s1.z > 0.5) {
+                d = min(d, sd_bezier(sp, p0, p1, p2));
+                if ((vFlags & 1u) != 0u) {
+                    vec2 prev = p0;
+                    for (int k = 1; k <= 8; ++k) {
+                        float t = float(k) * 0.125; float mt = 1.0 - t;
+                        vec2 curr = mt * mt * p0 + 2.0 * mt * t * p1 + t * t * p2;
+                        wn += wind_line(prev, curr, sp); prev = curr;
+                    }
+                }
+            } else {
+                d = min(d, sd_segment(sp, p0, p2));
+                if ((vFlags & 1u) != 0u) wn += wind_line(p0, p2, sp);
+            }
+        }
+        if ((vFlags & 1u) != 0u) {
+            bool isIn = ((vFlags & 2048u) != 0u) ? ((wn & 1) != 0) : (wn != 0);
+            if (isIn) d = -d;
+        } else if ((vFlags & 2u) != 0u) {
+            d = abs(d) - vParams.y * 0.5;
+        }
+        return d;
+    }
+    return 1e5;
+}
+
 void main() {
     vec4 col = eval_prim();
+    uint shIdx = (vFlags >> 16u) & 0xFFFFu;
+    if (shIdx > 0u && uIsClipPass == 0) {
+        vec4 sh = texelFetch(uAuxBuf, int(shIdx - 1u));
+        vec4 shCol = unpack_rgba8_fs(floatBitsToUint(sh.w));
+        float aaS = 1.0 / vPixelScale;
+        float dSh = eval_shadow_sdf(vLocalPos - sh.xy);
+        float shSpan = max(sh.z, 0.5) + aaS;
+        float shA = (1.0 - smoothstep(-shSpan * 0.5, shSpan * 0.5, dSh)) * shCol.a;
+        float outA = col.a + shA * (1.0 - col.a);
+        vec3 outRgb = (outA > 1e-5)
+            ? (col.rgb * col.a + shCol.rgb * shA * (1.0 - col.a)) / outA
+            : vec3(0.0);
+        col = vec4(outRgb, outA);
+    }
     if (uIsClipPass != 0) {
         if (col.a <= 0.001) discard;
         oColor = vec4(1.0, 1.0, 1.0, col.a);
@@ -1239,6 +1376,8 @@ OpenGLRenderer::OpenGLRenderer(uint32_t width, uint32_t height)
     glGenTextures(1, &cmd_tbo_tex_);
     glGenBuffers(1, &seg_tbo_buf_);
     glGenTextures(1, &seg_tbo_tex_);
+    glGenBuffers(1, &aux_tbo_buf_);
+    glGenTextures(1, &aux_tbo_tex_);
     glGenBuffers(2, pbo_);
 
     uint8_t white[4] = {255, 255, 255, 255};
@@ -1274,6 +1413,8 @@ OpenGLRenderer::~OpenGLRenderer() {
     glDeleteProgram(shade_prog_);
     glDeleteTextures(1, &fallback_tex_);
     glDeleteTextures(1, &font_tex_);
+    glDeleteTextures(1, &aux_tbo_tex_);
+    glDeleteBuffers(1, &aux_tbo_buf_);
     glDeleteTextures(1, &seg_tbo_tex_);
     glDeleteBuffers(1, &seg_tbo_buf_);
     glDeleteTextures(1, &cmd_tbo_tex_);
@@ -1287,6 +1428,7 @@ void OpenGLRenderer::cache_uniform_locations() {
     sdf_u_.uFontAtlas    = glGetUniformLocation(sdf_prog_, "uFontAtlas");
     sdf_u_.uFontIsSdf    = glGetUniformLocation(sdf_prog_, "uFontIsSdf");
     sdf_u_.uPathSegs     = glGetUniformLocation(sdf_prog_, "uPathSegs");
+    sdf_u_.uAuxBuf       = glGetUniformLocation(sdf_prog_, "uAuxBuf");
     sdf_u_.uBlitTex      = glGetUniformLocation(sdf_prog_, "uBlitTex");
     sdf_u_.uClipTex      = glGetUniformLocation(sdf_prog_, "uClipTex");
     sdf_u_.uHasClip      = glGetUniformLocation(sdf_prog_, "uHasClip");
@@ -1538,6 +1680,10 @@ void OpenGLRenderer::draw_layer_cmds(const FramePacket& pkt,
     }
     glActiveTexture(GL_TEXTURE4);
     glBindTexture(GL_TEXTURE_2D, clip_tex_);
+    if (pkt.aux_count > 0) {
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_BUFFER, aux_tbo_tex_);
+    }
 
     glUseProgram(sdf_prog_);
     glUniform1i(sdf_u_.uCommands, 0);
@@ -1546,6 +1692,7 @@ void OpenGLRenderer::draw_layer_cmds(const FramePacket& pkt,
     glUniform1i(sdf_u_.uPathSegs, 2);
     glUniform1i(sdf_u_.uBlitTex, 3);
     glUniform1i(sdf_u_.uClipTex, 4);
+    glUniform1i(sdf_u_.uAuxBuf, 5);
     glUniform2f(sdf_u_.uResolution, float(width_), float(height_));
     glUniform4f(sdf_u_.uCamRow0, cam_xform[0], cam_xform[2], cam_xform[4], 0.0f);
     glUniform4f(sdf_u_.uCamRow1, cam_xform[1], cam_xform[3], cam_xform[5], 0.0f);
@@ -1836,6 +1983,17 @@ void OpenGLRenderer::render(const FramePacket& pkt) {
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_BUFFER, seg_tbo_tex_);
         glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, seg_tbo_buf_);
+    }
+
+    if (pkt.aux_count > 0 && pkt.aux_vec4) {
+        glBindBuffer(GL_TEXTURE_BUFFER, aux_tbo_buf_);
+        glBufferData(GL_TEXTURE_BUFFER,
+                     pkt.aux_count * sizeof(AuxVec4),
+                     pkt.aux_vec4,
+                     GL_STREAM_DRAW);
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_BUFFER, aux_tbo_tex_);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, aux_tbo_buf_);
     }
 
     glActiveTexture(GL_TEXTURE1);

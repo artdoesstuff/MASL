@@ -1,10 +1,12 @@
 {
   "name": "masl-language",
   "displayName": "MASL (Melovio Animated Scripting Language)",
-  "description": "Syntax highlighting for Melovio .masl motion-graphics scripts",
-  "version": "0.2.0",
+  "description": "Syntax highlighting, diagnostics, and completions for Melovio .masl scripts",
+  "version": "0.3.0",
   "engines": { "vscode": "^1.70.0" },
   "categories": ["Programming Languages"],
+  "activationEvents": ["onLanguage:masl"],
+  "main": "./extension.js",
   "contributes": {
     "languages": [
       {
@@ -20,6 +22,16 @@
         "scopeName": "source.masl",
         "path": "./masl.tmLanguage.json"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "MASL",
+      "properties": {
+        "masl.exporterPath": {
+          "type": "string",
+          "default": "masl_export",
+          "description": "Path to masl_export binary used for --check --json diagnostics."
+        }
+      }
+    }
   }
 }

@@ -20,6 +20,7 @@ TESTS = [
     ("03_noise_rand", "tests/scripts/03_noise_rand.masl", []),
     ("04_data_vars",  "tests/scripts/04_data_vars.masl",  ["--var", "title=Q4"]),
     ("05_cache_layer","tests/scripts/05_cache_layer.masl",[]),
+    ("06_camera_fx",  "tests/scripts/06_camera_fx.masl",  []),
 ]
 
 W, H, FPS, DUR = 320, 180, 10, 0.5
@@ -97,6 +98,8 @@ def main() -> int:
             assert raw_q1 != raw1, "04_data_vars --var title=Q4 did not change rendered frame"
         elif name == "05_cache_layer":
             assert frames[0] != frames[-1], "05_cache_layer offset_x parallax did not move cached layer"
+        elif name == "06_camera_fx":
+            assert frames[0] != frames[-1], "06_camera_fx camera rotate/zoom did not animate"
 
         if name in golden and not args.update_golden:
             if golden[name] != digest:

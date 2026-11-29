@@ -343,7 +343,57 @@ shot "b" (0.5s) {
         assert(pkt && pkt->command_count == 1);
     }
 
+    // 18. Test camera rotate + shake, multi-stop gradients, SDF shadow, evenodd, cap:butt, hsl, trace
+    {
+        std::string src = read_file("tests/scripts/06_camera_fx.masl");
+        assert(!src.empty());
+        assert(masl_compile_with_path(eng, src.data(), src.size(), "tests/scripts/06_camera_fx.masl"));
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.25f));
+        assert(pkt != nullptr);
+        assert(pkt->aux_count >= 5); // 3 gradient stops + >=2 drop shadows
+        assert(pkt->commands[0].flags & masl::PRIM_GRADIENT_MULTI);
+        assert(pkt->commands[1].flags & masl::PRIM_HAS_SHADOW);
+        assert(pkt->commands[2].flags & masl::PRIM_FILL_EVENODD);
+        assert(pkt->commands[3].flags & masl::PRIM_CAP_BUTT);
+    }
+
+    // 19. Test hsl(), deg(), rad(), atan(), and rounded blit()
+    {
+        const char* ext_src = R"MASL(
+canvas 320x180 @ 10fps
+assets { badge: 1 }
+shot "ext" (1.0s) {
+  trace("angle_deg", deg(atan(1.0)))
+  blit(badge, 10, 10, 64, 64, r: 12, shadow: (2, 4, 6, hsla(120, 1.0, 0.5, 0.8)))
+  rect(100, 10, deg(rad(45.0)), 20, fill: hsl(0, 1.0, 0.5))
+}
+)MASL";
+        assert(masl_compile(eng, ext_src, std::strlen(ext_src)));
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
+        assert(pkt && pkt->command_count == 2);
+        assert(std::fabs(pkt->commands[0].feather - 12.0f) < 1e-4f);
+        assert(std::fabs(pkt->commands[1].geom[2] - 45.0f) < 1e-3f);
+        assert(pkt->commands[1].fill_color == masl::pack_rgba(255, 0, 0, 255));
+    }
+
+    // 20. Test vertical Japanese (tategaki) text layout & UTF-8 codepoint emission
+    {
+        const char* jp_src = R"MASL(
+canvas 640x480 @ 30fps
+shot "jp" (1.0s) {
+  text("東京\xE3\x83\xBC", 320, 40, size: 40, vertical: true, color: #FFF)
+}
+)MASL";
+        assert(masl_compile(eng, jp_src, std::strlen(jp_src)));
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
+        assert(pkt && pkt->command_count == 3);
+        assert(pkt->commands[0].flags & masl::PRIM_TEXT_VERTICAL);
+        assert(pkt->commands[1].geom[1] > pkt->commands[0].geom[1] + 20.0f);
+        // Third glyph 'ー' (U+30FC) must be rotated 90 degrees in vertical mode
+        assert(std::fabs(pkt->commands[2].xform[1] - 1.0f) < 1e-4f);
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 17 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 20 VM/compiler regression tests passed.\n");
     return 0;
 }

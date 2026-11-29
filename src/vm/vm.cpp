@@ -275,6 +275,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                      CpuLayerCache* cpu_cache,
                      DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds,
                      PathSeg* segs, uint32_t& seg_count, uint32_t max_segs,
+                     AuxVec4* auxs, uint32_t& aux_count, uint32_t max_aux,
                      LayerSlice* layers, uint32_t& layer_count, uint32_t max_layers,
                      PostPass* posts, uint32_t& post_count, uint32_t max_posts,
                      ShotSlice& out_slice,
@@ -440,6 +441,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::SIN: { push(std::sin(pop())); break; }
             case OpCode::COS: { push(std::cos(pop())); break; }
             case OpCode::TAN: { push(std::tan(pop())); break; }
+            case OpCode::ATAN: { push(std::atan(pop())); break; }
             case OpCode::ATAN2: { float x = pop(), y = pop(); push(std::atan2(y, x)); break; }
             case OpCode::LERP: { float t = pop(), b = pop(), a = pop(); push(a + (b - a) * t); break; }
             case OpCode::SQRT: { float v = pop(); push(v > 0.0f ? std::sqrt(v) : 0.0f); break; }
@@ -496,6 +498,29 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 uint8_t g = static_cast<uint8_t>(std::clamp(pop(), 0.0f, 255.0f));
                 uint8_t r = static_cast<uint8_t>(std::clamp(pop(), 0.0f, 255.0f));
                 push(u32_to_f32_bits(pack_rgba(r, g, b, a)));
+                break;
+            }
+            case OpCode::PACK_HSLA: {
+                float a01 = std::clamp(pop(), 0.0f, 1.0f);
+                float l   = std::clamp(pop(), 0.0f, 1.0f);
+                float s   = std::clamp(pop(), 0.0f, 1.0f);
+                float h   = std::fmod(pop(), 360.0f);
+                if (h < 0.0f) h += 360.0f;
+                float c = (1.0f - std::fabs(2.0f * l - 1.0f)) * s;
+                float x = c * (1.0f - std::fabs(std::fmod(h / 60.0f, 2.0f) - 1.0f));
+                float m = l - c * 0.5f;
+                float rf = 0, gf = 0, bf = 0;
+                if      (h < 60.0f)  { rf = c; gf = x; } 
+                else if (h < 120.0f) { rf = x; gf = c; }
+                else if (h < 180.0f) { gf = c; bf = x; }
+                else if (h < 240.0f) { gf = x; bf = c; }
+                else if (h < 300.0f) { rf = x; bf = c; }
+                else                 { rf = c; bf = x; }
+                uint8_t r8 = static_cast<uint8_t>(std::lround((rf + m) * 255.0f));
+                uint8_t g8 = static_cast<uint8_t>(std::lround((gf + m) * 255.0f));
+                uint8_t b8 = static_cast<uint8_t>(std::lround((bf + m) * 255.0f));
+                uint8_t a8 = static_cast<uint8_t>(std::lround(a01 * 255.0f));
+                push(u32_to_f32_bits(pack_rgba(r8, g8, b8, a8)));
                 break;
             }
             case OpCode::SCALE_ALPHA: {
@@ -712,16 +737,53 @@ bool eval_shot_slice(const CompiledProgram& prog,
             }
 
             case OpCode::SET_CAMERA: {
+                float shake_freq = pop(), shake_amp = pop(), rot_deg = pop();
                 float pan_y = pop(), pan_x = pop(), zoom = pop();
+                float sx = 0.0f, sy = 0.0f;
+                if (shake_amp > 0.0f && shake_freq > 0.0f) {
+                    float st = shot_time * shake_freq;
+                    sx = perlin_noise3(st, 17.3f, 0.0f) * shake_amp;
+                    sy = perlin_noise3(st, 91.7f, 0.0f) * shake_amp;
+                }
+                float rad = rot_deg * (PI / 180.0f);
+                float cs = std::cos(rad) * zoom;
+                float sn = std::sin(rad) * zoom;
                 float cx = prog.width * 0.5f;
                 float cy = prog.height * 0.5f;
+                float ox = -(cx + pan_x + sx);
+                float oy = -(cy + pan_y + sy);
                 out_slice.camera.zoom     = zoom;
-                out_slice.camera.xform[0] = zoom;
-                out_slice.camera.xform[1] = 0.0f;
-                out_slice.camera.xform[2] = 0.0f;
-                out_slice.camera.xform[3] = zoom;
-                out_slice.camera.xform[4] = cx - (cx + pan_x) * zoom;
-                out_slice.camera.xform[5] = cy - (cy + pan_y) * zoom;
+                out_slice.camera.xform[0] = cs;
+                out_slice.camera.xform[1] = sn;
+                out_slice.camera.xform[2] = -sn;
+                out_slice.camera.xform[3] = cs;
+                out_slice.camera.xform[4] = cs * ox - sn * oy + cx;
+                out_slice.camera.xform[5] = sn * ox + cs * oy + cy;
+                break;
+            }
+
+            case OpCode::ALLOC_AUX4: {
+                float w = pop(), z = pop(), y = pop(), x = pop();
+                if (aux_count >= max_aux) { out_error = "Max aux buffer entries exceeded"; return false; }
+                auxs[aux_count++] = {x, y, z, w};
+                if (!push(float(aux_count))) return false;
+                break;
+            }
+
+            case OpCode::ALLOC_GRAD_STOPS: {
+                uint8_t cnt = read_u8();
+                if (aux_count + cnt > max_aux) { out_error = "Max aux buffer entries exceeded"; return false; }
+                float positions[16]{};
+                float colors[16]{};
+                for (int i = int(cnt) - 1; i >= 0; --i) {
+                    positions[i] = pop();
+                    colors[i]    = pop();
+                }
+                uint32_t base_idx = aux_count;
+                for (uint8_t i = 0; i < cnt; ++i) {
+                    auxs[aux_count++] = {positions[i], colors[i], 0.0f, 0.0f};
+                }
+                if (!push(float(base_idx))) return false;
                 break;
             }
 
@@ -850,7 +912,10 @@ bool eval_shot_slice(const CompiledProgram& prog,
             }
 
             case OpCode::DRAW_RECT: {
-                uint8_t  flags      = read_u8();
+                uint16_t flags      = read_u16();
+                uint32_t grad_cnt   = static_cast<uint32_t>(pop());
+                uint32_t grad_off   = static_cast<uint32_t>(pop());
+                uint32_t shadow_idx = static_cast<uint32_t>(pop());
                 float    corner_r   = pop();
                 float    grad_ang   = pop() * (PI / 180.0f);
                 float    grad_pow   = pop();
@@ -867,7 +932,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
                 c.type         = static_cast<uint32_t>(corner_r > 0.0f ? PrimType::RoundedRect : PrimType::Rect);
-                c.flags        = flags;
+                c.flags        = uint32_t(flags) | ((shadow_idx & 0xFFFFu) << 16u);
                 c.fill_color   = fill;
                 c.stroke_color = stroke;
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
@@ -877,26 +942,30 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 c.params[1] = stroke_w;
                 c.params[2] = grad_ang;
                 c.params[3] = corner_r;
+                if (flags & PRIM_GRADIENT_MULTI) {
+                    c.asset_id = (grad_off & 0xFFFFu) | ((grad_cnt & 0xFFFFu) << 16u);
+                }
                 break;
             }
 
             case OpCode::DRAW_ROUNDED_RECT: {
-                uint8_t  flags    = read_u8();
-                float    feather  = std::max(0.0f, pop());
-                float    stroke_w = pop();
-                uint32_t stroke   = f32_to_u32_bits(pop());
-                uint32_t fill     = f32_to_u32_bits(pop());
-                float    r        = pop();
-                float    h        = pop();
-                float    w        = pop();
-                float    y        = pop();
-                float    x        = pop();
+                uint16_t flags      = read_u16();
+                uint32_t shadow_idx = static_cast<uint32_t>(pop());
+                float    feather    = std::max(0.0f, pop());
+                float    stroke_w   = pop();
+                uint32_t stroke     = f32_to_u32_bits(pop());
+                uint32_t fill       = f32_to_u32_bits(pop());
+                float    r          = pop();
+                float    h          = pop();
+                float    w          = pop();
+                float    y          = pop();
+                float    x          = pop();
                 if (!ensure_layer()) return false;
                 if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
                 c.type         = static_cast<uint32_t>(PrimType::RoundedRect);
-                c.flags        = flags;
+                c.flags        = uint32_t(flags) | ((shadow_idx & 0xFFFFu) << 16u);
                 c.fill_color   = fill;
                 c.stroke_color = stroke;
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
@@ -907,34 +976,39 @@ bool eval_shot_slice(const CompiledProgram& prog,
             }
 
             case OpCode::DRAW_CIRCLE: {
-                uint16_t flags    = read_u16();
-                float    dash_off = pop();
-                float    gap_len  = pop();
-                float    dash_len = pop();
-                float    trim1    = pop();
-                float    trim0    = pop();
-                float    tex_sc   = pop();
-                float    aux_p    = pop();
-                float    feather  = std::max(0.0f, pop());
-                float    stroke_w = pop();
-                uint32_t stroke   = f32_to_u32_bits(pop());
-                uint32_t fill     = f32_to_u32_bits(pop());
-                float    r        = pop();
-                float    cy       = pop();
-                float    cx       = pop();
+                uint16_t flags      = read_u16();
+                uint32_t grad_cnt   = static_cast<uint32_t>(pop());
+                uint32_t grad_off   = static_cast<uint32_t>(pop());
+                uint32_t shadow_idx = static_cast<uint32_t>(pop());
+                float    dash_off   = pop();
+                float    gap_len    = pop();
+                float    dash_len   = pop();
+                float    trim1      = pop();
+                float    trim0      = pop();
+                float    tex_sc     = pop();
+                float    aux_p      = pop();
+                float    feather    = std::max(0.0f, pop());
+                float    stroke_w   = pop();
+                uint32_t stroke     = f32_to_u32_bits(pop());
+                uint32_t fill       = f32_to_u32_bits(pop());
+                float    r          = pop();
+                float    cy         = pop();
+                float    cx         = pop();
                 if (!ensure_layer()) return false;
                 if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
                 c.type         = static_cast<uint32_t>(PrimType::Circle);
-                c.flags        = flags;
+                c.flags        = uint32_t(flags) | ((shadow_idx & 0xFFFFu) << 16u);
                 c.fill_color   = fill;
                 c.stroke_color = stroke;
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
                 c.feather      = feather;
                 c.geom[0] = cx; c.geom[1] = cy; c.geom[2] = r; c.geom[3] = r;
                 c.params[0] = r; c.params[1] = stroke_w; c.params[2] = aux_p; c.params[3] = tex_sc;
-                if (flags & PRIM_HAS_TRIM) {
+                if (flags & PRIM_GRADIENT_MULTI) {
+                    c.asset_id = (grad_off & 0xFFFFu) | ((grad_cnt & 0xFFFFu) << 16u);
+                } else if (flags & PRIM_HAS_TRIM) {
                     c.asset_id = pack_trim_u32(trim0, trim1);
                 }
                 if (flags & PRIM_HAS_DASH) {
@@ -944,25 +1018,26 @@ bool eval_shot_slice(const CompiledProgram& prog,
             }
 
             case OpCode::DRAW_LINE: {
-                uint16_t flags    = read_u16();
-                float    dash_off = pop();
-                float    gap_len  = pop();
-                float    dash_len = pop();
-                float    trim1    = pop();
-                float    trim0    = pop();
-                float    feather  = std::max(0.0f, pop());
-                uint32_t color    = f32_to_u32_bits(pop());
-                float    width    = pop();
-                float    y1       = pop();
-                float    x1       = pop();
-                float    y0       = pop();
-                float    x0       = pop();
+                uint16_t flags      = read_u16();
+                uint32_t shadow_idx = static_cast<uint32_t>(pop());
+                float    dash_off   = pop();
+                float    gap_len    = pop();
+                float    dash_len   = pop();
+                float    trim1      = pop();
+                float    trim0      = pop();
+                float    feather    = std::max(0.0f, pop());
+                uint32_t color      = f32_to_u32_bits(pop());
+                float    width      = pop();
+                float    y1         = pop();
+                float    x1         = pop();
+                float    y0         = pop();
+                float    x0         = pop();
                 if (!ensure_layer()) return false;
                 if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
                 c.type         = static_cast<uint32_t>(PrimType::Line);
-                c.flags        = flags;
+                c.flags        = uint32_t(flags) | ((shadow_idx & 0xFFFFu) << 16u);
                 c.stroke_color = color;
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
                 c.feather      = feather;
@@ -979,7 +1054,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::DRAW_TEXT: {
                 uint16_t str_idx = read_u16();
-                uint8_t  flags   = read_u8();
+                uint16_t flags   = read_u16();
                 float    align   = pop();
                 uint32_t color   = f32_to_u32_bits(pop());
                 float    size    = pop();
@@ -998,7 +1073,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::DRAW_TEXT_FMT: {
                 uint16_t tmpl_idx = read_u16();
-                uint8_t  flags    = read_u8();
+                uint16_t flags    = read_u16();
                 const TextTemplate& tmpl = prog.text_templates[tmpl_idx];
 
                 float    align  = pop();
@@ -1082,25 +1157,28 @@ bool eval_shot_slice(const CompiledProgram& prog,
             }
 
             case OpCode::DRAW_BLIT: {
-                uint8_t  flags    = read_u8();
-                uint32_t tint     = f32_to_u32_bits(pop());
-                float    v1       = pop();
-                float    u1       = pop();
-                float    v0       = pop();
-                float    u0       = pop();
-                float    h        = pop();
-                float    w        = pop();
-                float    y        = pop();
-                float    x        = pop();
-                uint32_t asset_id = static_cast<uint32_t>(pop());
+                uint16_t flags      = read_u16();
+                uint32_t shadow_idx = static_cast<uint32_t>(pop());
+                float    corner_r   = std::max(0.0f, pop());
+                uint32_t tint       = f32_to_u32_bits(pop());
+                float    v1         = pop();
+                float    u1         = pop();
+                float    v0         = pop();
+                float    u0         = pop();
+                float    h          = pop();
+                float    w          = pop();
+                float    y          = pop();
+                float    x          = pop();
+                uint32_t asset_id   = static_cast<uint32_t>(pop());
                 if (!ensure_layer()) return false;
                 if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
                 DrawCmd& c = cmds[cmd_count++];
                 std::memset(&c, 0, sizeof(DrawCmd));
                 c.type       = static_cast<uint32_t>(PrimType::Blit);
-                c.flags      = flags | PRIM_HAS_FILL;
+                c.flags      = uint32_t(flags) | PRIM_HAS_FILL | ((shadow_idx & 0xFFFFu) << 16u);
                 c.fill_color = tint;
                 c.asset_id   = asset_id;
+                c.feather    = corner_r;
                 std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
                 c.geom[0]    = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
                 c.params[0]  = u0; c.params[1] = v0; c.params[2] = u1; c.params[3] = v1;
@@ -1212,8 +1290,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
             }
 
             case OpCode::END_PATH: {
-                uint16_t flags    = read_u16();
-                float    dash_off = pop();
+                uint16_t flags      = read_u16();
+                uint32_t shadow_idx = static_cast<uint32_t>(pop());
+                float    dash_off   = pop();
                 float    gap_len  = pop();
                 float    dash_len = pop();
                 float    trim1    = pop();
@@ -1230,7 +1309,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                     DrawCmd& c = cmds[cmd_count++];
                     std::memset(&c, 0, sizeof(DrawCmd));
                     c.type         = static_cast<uint32_t>(PrimType::Path);
-                    c.flags        = flags;
+                    c.flags        = uint32_t(flags) | ((shadow_idx & 0xFFFFu) << 16u);
                     c.fill_color   = fill;
                     c.stroke_color = stroke;
                     std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
@@ -1271,6 +1350,16 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 float t1 = pop(), t0 = pop();
                 if (shot_time >= t0 && shot_time <= t1) {
                     out_caption = &prog.str_pool[str_idx];
+                }
+                break;
+            }
+
+            case OpCode::TRACE: {
+                uint16_t str_idx = read_u16();
+                float val = pop();
+                if (frame_index == 0) {
+                    std::fprintf(stderr, "[MASL trace] %s = %g\n",
+                                 prog.str_pool[str_idx].c_str(), double(val));
                 }
                 break;
             }
@@ -1351,6 +1440,51 @@ void emit_text_line(const FontAtlas& font, std::string_view line,
 
 } // namespace
 
+static bool is_vertical_rot_cp(uint32_t cp) noexcept {
+    return cp == 0x30FCu || cp == 0x2014u || cp == 0x2013u ||
+           cp == 0x300Cu || cp == 0x300Du || cp == 0x300Eu || cp == 0x300Fu;
+}
+
+static void emit_vertical_col(const FontAtlas& font, std::string_view col_str,
+                              float col_x, float start_y, float size, float lh,
+                              float tracking, uint32_t color, uint32_t flags,
+                              const float xform[6],
+                              DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds) noexcept {
+    if (col_str.empty()) return;
+    Mat2D parent{};
+    std::memcpy(parent.m, xform, sizeof(parent.m));
+    const float step_y = size * lh + tracking;
+    float cur_y = start_y;
+    size_t i = 0;
+    while (i < col_str.size()) {
+        const uint32_t cp = next_utf8_cp(col_str, i);
+        const GlyphMetric& g = font.lookup_glyph(cp);
+        if (g.visible && cmd_count < max_cmds) {
+            DrawCmd& c = cmds[cmd_count++];
+            std::memset(&c, 0, sizeof(DrawCmd));
+            c.type       = static_cast<uint32_t>(PrimType::Glyph);
+            c.flags      = flags | PRIM_HAS_FILL;
+            c.fill_color = color;
+            const float gx = col_x - g.xadvance * size * 0.5f + g.xoff * size;
+            const float gy = cur_y + font.ascent * size + g.yoff * size;
+            const float gw = g.w * size;
+            const float gh = g.h * size;
+            if (is_vertical_rot_cp(cp)) {
+                const float rcx = col_x;
+                const float rcy = cur_y + size * 0.5f;
+                Mat2D rot90{{0.0f, 1.0f, -1.0f, 0.0f, rcx + rcy, rcy - rcx}};
+                Mat2D mx = Mat2D::mul(parent, rot90);
+                std::memcpy(c.xform, mx.m, sizeof(c.xform));
+            } else {
+                std::memcpy(c.xform, xform, sizeof(c.xform));
+            }
+            c.geom[0] = gx; c.geom[1] = gy; c.geom[2] = gw; c.geom[3] = gh;
+            c.params[0] = g.u0; c.params[1] = g.v0; c.params[2] = g.u1; c.params[3] = g.v1;
+        }
+        cur_y += step_y;
+    }
+}
+
 void emit_text_glyph_cmds(const FontAtlas& font,
                           std::string_view text,
                           float x, float y, float size,
@@ -1362,6 +1496,27 @@ void emit_text_glyph_cmds(const FontAtlas& font,
                           float max_width) noexcept {
     if (text.empty() || size <= 0.0f) return;
     const float lh = (line_height > 0.0f) ? line_height : 1.25f;
+    if ((flags & PRIM_TEXT_VERTICAL) != 0u) {
+        const float col_step = size * 1.35f;
+        uint32_t col_idx = 0;
+        size_t pos = 0;
+        while (pos <= text.size()) {
+            size_t nl = text.find('\n', pos);
+            std::string_view col_str = (nl == std::string_view::npos)
+                                           ? text.substr(pos)
+                                           : text.substr(pos, nl - pos);
+            size_t cp_cnt = 0;
+            for (size_t k = 0; k < col_str.size(); ) { next_utf8_cp(col_str, k); ++cp_cnt; }
+            const float col_h = float(cp_cnt) * (size * lh + tracking);
+            const float sy = y - col_h * align;
+            emit_vertical_col(font, col_str, x - float(col_idx) * col_step, sy,
+                              size, lh, tracking, color, flags, xform, cmds, cmd_count, max_cmds);
+            ++col_idx;
+            if (nl == std::string_view::npos) break;
+            pos = nl + 1;
+        }
+        return;
+    }
     uint32_t line_idx = 0;
     size_t pos = 0;
 
@@ -1432,6 +1587,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
 
     constexpr uint32_t MAX_LAYERS = 128;
     constexpr uint32_t MAX_POST   = 64;
+    constexpr uint32_t MAX_AUX    = 8192;
 
     LayerSlice* layers = arena.alloc<LayerSlice>(MAX_LAYERS);
     PostPass*   posts  = arena.alloc<PostPass>(MAX_POST);
@@ -1443,21 +1599,26 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     const size_t avail   = arena.remaining();
     const size_t reserve = 32768;
     const size_t usable  = (avail > reserve) ? (avail - reserve) : 0;
+    const uint32_t dyn_max_aux = std::min<uint32_t>(
+        MAX_AUX, static_cast<uint32_t>((usable / 16u) / sizeof(AuxVec4)));
+    const size_t rem_after_aux = usable - size_t(dyn_max_aux) * sizeof(AuxVec4);
     const uint32_t dyn_max_cmds = std::min<uint32_t>(
-        MAX_CMDS, static_cast<uint32_t>((usable * 5u) / (8u * sizeof(DrawCmd))));
+        MAX_CMDS, static_cast<uint32_t>((rem_after_aux * 5u) / (8u * sizeof(DrawCmd))));
     const uint32_t dyn_max_segs = std::min<uint32_t>(
-        MAX_SEGS, static_cast<uint32_t>((usable * 3u) / (8u * sizeof(PathSeg))));
+        MAX_SEGS, static_cast<uint32_t>((rem_after_aux * 3u) / (8u * sizeof(PathSeg))));
 
+    AuxVec4* auxs = dyn_max_aux  ? arena.alloc<AuxVec4>(dyn_max_aux) : nullptr;
     DrawCmd* cmds = dyn_max_cmds ? arena.alloc<DrawCmd>(dyn_max_cmds) : nullptr;
     PathSeg* segs = dyn_max_segs ? arena.alloc<PathSeg>(dyn_max_segs) : nullptr;
 
-    if (!cmds || !segs) {
+    if (!cmds || !segs || !auxs) {
         out_error = "FrameArena capacity exceeded";
         return false;
     }
 
     out_packet.commands          = cmds;
     out_packet.path_segments     = segs;
+    out_packet.aux_vec4          = auxs;
     out_packet.layers            = layers;
     out_packet.post_passes       = posts;
     out_packet.command_capacity  = dyn_max_cmds;
@@ -1479,6 +1640,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
 
     uint32_t           cmd_count      = 0;
     uint32_t           seg_count      = 0;
+    uint32_t           aux_count      = 0;
     uint32_t           layer_count    = 0;
     uint32_t           post_count     = 0;
     const std::string* active_cap_str = nullptr;
@@ -1491,6 +1653,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                          arena, cpu_cache,
                          cmds, cmd_count, dyn_max_cmds,
                          segs, seg_count, dyn_max_segs,
+                         auxs, aux_count, dyn_max_aux,
                          layers, layer_count, MAX_LAYERS,
                          posts, post_count, MAX_POST,
                          out_packet.shots[0], active_cap_str, out_error)) {
@@ -1515,6 +1678,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                                  arena, cpu_cache,
                                  cmds, cmd_count, dyn_max_cmds,
                                  segs, seg_count, dyn_max_segs,
+                                 auxs, aux_count, dyn_max_aux,
                                  layers, layer_count, MAX_LAYERS,
                                  posts, post_count, MAX_POST,
                                  out_packet.shots[1], cap_b, out_error)) {
@@ -1581,6 +1745,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
 
     out_packet.command_count  = cmd_count;
     out_packet.path_seg_count = seg_count;
+    out_packet.aux_count      = aux_count;
     out_packet.layer_count    = layer_count;
     out_packet.post_count     = post_count;
     return true;

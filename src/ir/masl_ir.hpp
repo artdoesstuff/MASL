@@ -62,8 +62,14 @@ enum PrimFlags : uint32_t {
     PRIM_EXP_FALLOFF  = 1 << 4,
     PRIM_MOON_SURFACE = 1 << 5,
     PRIM_HAS_TRIM     = 1 << 6,
-    PRIM_GRADIENT_R   = 1 << 7,
-    PRIM_HAS_DASH     = 1 << 8
+    PRIM_GRADIENT_R     = 1 << 7,
+    PRIM_HAS_DASH       = 1 << 8,
+    PRIM_GRADIENT_MULTI = 1 << 9,
+    PRIM_HAS_SHADOW     = 1 << 10,
+    PRIM_FILL_EVENODD   = 1 << 11,
+    PRIM_CAP_BUTT       = 1 << 12,
+    PRIM_CAP_SQUARE     = 1 << 13,
+    PRIM_TEXT_VERTICAL  = 1 << 14
 };
 
 constexpr uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noexcept {
@@ -110,6 +116,11 @@ struct alignas(16) PathSeg {
 
 static_assert(sizeof(PathSeg) == 32, "PathSeg must remain 32 bytes");
 static_assert(std::is_trivially_copyable_v<PathSeg>, "PathSeg must be POD");
+
+struct alignas(16) AuxVec4 {
+    float x, y, z, w;
+};
+static_assert(sizeof(AuxVec4) == 16, "AuxVec4 must remain 16 bytes");
 
 enum class BlendMode : uint32_t {
     Normal   = 0,
@@ -208,6 +219,9 @@ struct FramePacket {
 
     const PathSeg*    path_segments;
     uint32_t          path_seg_count;
+
+    const AuxVec4*    aux_vec4;
+    uint32_t          aux_count;
 
     const LayerSlice* layers;
     uint32_t          layer_count;
