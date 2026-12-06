@@ -635,7 +635,62 @@ shot "ext" (1.0s) {
         assert(std::fabs(pkt->post_passes[0].params[0] - 12.0f) < 1e-3f);
     }
 
+    // Test 34: v0.6.1 math QoL builtins (mod, ceil, fract, sign)
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (1.0s) {
+                rect(mod(7.5, 3.0), ceil(2.1), fract(3.75), sign(-4.0), fill: #FFFFFF)
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.1f));
+        assert(pkt && pkt->command_count == 1);
+        assert(std::fabs(pkt->commands[0].geom[0] - 1.5f) < 1e-4f);
+        assert(std::fabs(pkt->commands[0].geom[1] - 3.0f) < 1e-4f);
+        assert(std::fabs(pkt->commands[0].geom[2] - 0.75f) < 1e-4f);
+        assert(std::fabs(pkt->commands[0].geom[3] - (-1.0f)) < 1e-4f);
+    }
+
+    // Test 35: v0.6.1 clear() and background() layer-clear aliases
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (1.0s) {
+                layer a { clear(#123456) }
+                layer b { background(#654321) }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.1f));
+        assert(pkt && pkt->layer_count == 2 && pkt->layers[0].has_clear && pkt->layers[1].has_clear);
+        assert(pkt->layers[0].clear_color == masl::pack_rgba(0x12, 0x34, 0x56, 0xFF));
+        assert(pkt->layers[1].clear_color == masl::pack_rgba(0x65, 0x43, 0x21, 0xFF));
+    }
+
+    // Test 36: v0.6.1 CpuLayerCache rebases Glyph PRIM_GRADIENT_V aux index across cached frames
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                layer bg_dyn {
+                    gradient_rect(0, 0, 100, 100, stops: (#111111 @ 0.0, #222222 @ 0.5, #333333 @ 1.0))
+                }
+                layer cached_txt(cache: true) {
+                    text("A", 500, 500, size: 80, color: #FFFFFF, fill_end: #FF2E7A)
+                }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt0 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
+        assert(pkt0 && pkt0->aux_count == 4);
+        assert(pkt0->commands[1].asset_id == 4u);
+        const auto* pkt1 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.5f));
+        assert(pkt1 && pkt1->aux_count == 4);
+        assert(pkt1->commands[1].asset_id == 4u);
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 33 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 36 VM/compiler regression tests passed.\n");
     return 0;
 }

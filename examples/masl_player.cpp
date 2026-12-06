@@ -229,7 +229,7 @@ void format_timecode(double sec, char* out, size_t out_sz) {
     const long total_cs = static_cast<long>(std::floor(sec * 100.0 + 0.5));
     const long cs       = total_cs % 100;
     const long secs     = (total_cs / 100) % 60;
-    const long mins     = total_cs / 6000;
+    const long mins     = std::min(total_cs / 6000, 9999L);
     std::snprintf(out, out_sz, "%02ld:%02ld.%02ld", mins, secs, cs);
 }
 
@@ -358,7 +358,7 @@ void emit_timeline_hud(masl_engine_t* engine, const PlayerState& state) {
                     hud_rgba(20, 22, 28, 255), 2.0f);
 
     // MM:SS.ff timecode + play/pause indicator label
-    char cur_tc[24], dur_tc[24], tc_line[64];
+    char cur_tc[32], dur_tc[32], tc_line[80];
     format_timecode(state.playhead, cur_tc, sizeof(cur_tc));
     format_timecode(state.duration, dur_tc, sizeof(dur_tc));
     std::snprintf(tc_line, sizeof(tc_line), "%s / %s", cur_tc, dur_tc);

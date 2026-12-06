@@ -2161,7 +2161,7 @@ private:
             emit_u16(add_str(lbl));
             return;
         }
-        if (id.text == "fill") {
+        if (id.text == "fill" || id.text == "clear" || id.text == "background") {
             parse_color_expr();
             expect(TokKind::RParen, "Expected ')'");
             emit_op(OpCode::CLEAR_LAYER);
@@ -4056,6 +4056,10 @@ private:
                 else if (id.text == "sqrt" && argc == 1)       emit_op(OpCode::SQRT);
                 else if (id.text == "exp" && argc == 1)        emit_op(OpCode::EXP);
                 else if (id.text == "floor" && argc == 1)      emit_op(OpCode::FLOOR);
+                else if (id.text == "ceil" && argc == 1)       emit_op(OpCode::CEIL);
+                else if (id.text == "fract" && argc == 1)      emit_op(OpCode::FRACT);
+                else if (id.text == "sign" && argc == 1)       emit_op(OpCode::SIGN);
+                else if (id.text == "mod" && argc == 2)        emit_op(OpCode::MOD);
                 else if (id.text == "rand" && argc == 1)       emit_op(OpCode::RAND1);
                 else if (id.text == "pow" && argc == 2)        emit_op(OpCode::POW);
                 else if (id.text == "min" && argc == 2)        emit_op(OpCode::MIN);

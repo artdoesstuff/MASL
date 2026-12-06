@@ -615,6 +615,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 break;
             }
             case OpCode::FLOOR: { push(std::floor(pop())); break; }
+            case OpCode::CEIL:  { push(std::ceil(pop())); break; }
+            case OpCode::FRACT: { float a = pop(); push(a - std::floor(a)); break; }
+            case OpCode::SIGN:  { float a = pop(); push(a > 0.0f ? 1.0f : (a < 0.0f ? -1.0f : 0.0f)); break; }
             case OpCode::SMOOTHSTEP: {
                 float x = pop(), e1 = pop(), e0 = pop();
                 float t = std::clamp((x - e0) / (e1 - e0 + 1e-6f), 0.0f, 1.0f);
@@ -1077,6 +1080,8 @@ bool eval_shot_slice(const CompiledProgram& prog,
                                     uint32_t off = (dc.asset_id & 0xFFFFu) + base_a;
                                     uint32_t cnt = (dc.asset_id >> 16u) & 0xFFFFu;
                                     dc.asset_id = (off & 0xFFFFu) | ((cnt & 0xFFFFu) << 16u);
+                                } else if (dc.type == static_cast<uint32_t>(PrimType::Glyph) && (dc.flags & PRIM_GRADIENT_V) != 0u && dc.asset_id > 0u && add_a > 0) {
+                                    dc.asset_id += base_a;
                                 }
                                 uint32_t sh_idx = (dc.flags >> 16u) & 0xFFFFu;
                                 if (sh_idx > 0u && add_a > 0) {

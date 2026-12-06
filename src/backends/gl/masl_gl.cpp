@@ -1439,14 +1439,31 @@ void main() {
             vec2 duv = 0.5 + 0.5 * q * (1.0 + str * 0.01 * r2);
             col = (duv.x >= 0.0 && duv.x <= 1.0 && duv.y >= 0.0 && duv.y <= 1.0) ? texture(uTex, duv) : vec4(0.0, 0.0, 0.0, 1.0);
         } else {
-            float sc = max(2.0, uParams.y > 0.0 ? uParams.y : 14.0);
-            vec2 cell = floor(uv * sc);
-            float h1 = hash13(vec3(cell, uParams.z + 1.7)) - 0.5;
-            float h2 = hash13(vec3(cell, uParams.z + 9.3)) - 0.5;
+            // Voronoi angular glass-shard refraction
+            float sc = max(2.0, uParams.y > 0.0 ? uParams.y : 10.0);
+            vec2 p = uv * vec2(sc * (uResolution.x / max(uResolution.y, 1.0)), sc);
+            vec2 ip = floor(p);
+            vec2 fp = fract(p);
+            float d1 = 8.0, d2 = 8.0;
+            vec2 bestCell = ip;
+            for (int jy = -1; jy <= 1; ++jy) {
+                for (int jx = -1; jx <= 1; ++jx) {
+                    vec2 nb = vec2(float(jx), float(jy));
+                    vec2 cid = ip + nb;
+                    vec2 pt = vec2(hash13(vec3(cid, uParams.z + 1.3)), hash13(vec3(cid, uParams.z + 7.9)));
+                    float dist = length(nb + pt - fp);
+                    if (dist < d1) { d2 = d1; d1 = dist; bestCell = cid; }
+                    else if (dist < d2) { d2 = dist; }
+                }
+            }
+            float h1 = hash13(vec3(bestCell, uParams.z + 3.1)) - 0.5;
+            float h2 = hash13(vec3(bestCell, uParams.z + 11.7)) - 0.5;
             vec2 off = vec2(h1, h2) * (str / max(uResolution, vec2(1.0)));
             col.r = texture(uTex, clamp(uv + off * 1.15, 0.0, 1.0)).r;
             col.g = texture(uTex, clamp(uv + off,        0.0, 1.0)).g;
             col.b = texture(uTex, clamp(uv + off * 0.85, 0.0, 1.0)).b;
+            float edge = 1.0 - smoothstep(0.0, 0.045, d2 - d1);
+            col.rgb += vec3(edge * clamp(str / 40.0, 0.0, 0.35));
         }
     }
     oColor = col;
@@ -1827,7 +1844,8 @@ void OpenGLRenderer::destroy_targets() {
     if (bloom_a_fbo_) { glDeleteFramebuffers(1, &bloom_a_fbo_); glDeleteTextures(1, &bloom_a_tex_); }
     if (bloom_b_fbo_) { glDeleteFramebuffers(1, &bloom_b_fbo_); glDeleteTextures(1, &bloom_b_tex_); }
     if (trail_fbo_)   { glDeleteFramebuffers(1, &trail_fbo_);   glDeleteTextures(1, &trail_tex_); }
-    layer_fbo_ = scene_fbo_ = shot_b_fbo_ = ping_fbo_ = temp_fbo_ = clip_fbo_ = bloom_a_fbo_ = bloom_b_fbo_ = 0;
+    layer_fbo_ = scene_fbo_ = shot_b_fbo_ = ping_fbo_ = temp_fbo_ = clip_fbo_ = bloom_a_fbo_ = bloom_b_fbo_ = trail_fbo_ = 0;
+    layer_tex_ = scene_tex_ = shot_b_tex_ = ping_tex_ = temp_tex_ = clip_tex_ = bloom_a_tex_ = bloom_b_tex_ = trail_tex_ = 0;
 }
 
 void OpenGLRenderer::resize(uint32_t width, uint32_t height) {

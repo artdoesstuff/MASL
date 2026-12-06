@@ -69,6 +69,8 @@ struct CpuLayerCache {
                 uint32_t cnt = (c.asset_id >> 16u) & 0xFFFFu;
                 if (off >= a_base) off -= a_base;
                 c.asset_id = (off & 0xFFFFu) | ((cnt & 0xFFFFu) << 16u);
+            } else if (c.type == static_cast<uint32_t>(PrimType::Glyph) && (c.flags & PRIM_GRADIENT_V) != 0u && c.asset_id > a_base && a_count > 0) {
+                c.asset_id -= a_base;
             }
             uint32_t sh_idx = (c.flags >> 16u) & 0xFFFFu;
             if (sh_idx > 0u && a_count > 0 && sh_idx > a_base) {
