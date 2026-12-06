@@ -1127,11 +1127,14 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 break;
             }
             case OpCode::END_CLIP_SHAPE: {
+                uint8_t inv = read_u8();
                 if (!ensure_layer()) return false;
-                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
-                DrawCmd& c = cmds[cmd_count++];
-                std::memset(&c, 0, sizeof(DrawCmd));
-                c.type = static_cast<uint32_t>(PrimType::EndClipShape);
+                if (cmd_count < max_cmds) {
+                    DrawCmd& c = cmds[cmd_count++];
+                    std::memset(&c, 0, sizeof(DrawCmd));
+                    c.type  = static_cast<uint32_t>(PrimType::EndClipShape);
+                    c.flags = inv ? 1u : 0u;
+                }
                 break;
             }
             case OpCode::END_CLIP: {
@@ -1904,6 +1907,19 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 break;
             }
 
+            case OpCode::POST_SHADER: {
+                uint16_t sidx = read_u16();
+                float p3 = pop(), p2 = pop(), p1 = pop(), p0 = pop();
+                if (post_count < max_posts) {
+                    PostPass& P = posts[post_count++];
+                    P.op        = PostOpType::CustomShader;
+                    P.color     = 0;
+                    P.pad0      = sidx;
+                    P.pad1      = 0;
+                    P.params[0] = p0; P.params[1] = p1; P.params[2] = p2; P.params[3] = p3;
+                }
+                break;
+            }
             case OpCode::POST_OP: {
                 auto ptype = static_cast<PostOpType>(read_u8());
                 float p3 = pop(), p2 = pop(), p1 = pop(), p0 = pop();
@@ -2178,6 +2194,12 @@ static void emit_text_glyph_pass(const FontAtlas& font,
                                  float max_width,
                                  uint8_t font_slot) noexcept {
     const float lh = (line_height > 0.0f) ? line_height : 1.25f;
+    if ((flags & PRIM_VALIGN_MIDDLE) != 0u && (flags & PRIM_TEXT_VERTICAL) == 0u) {
+        int line_cnt = 1;
+        for (char ch : text) if (ch == '\n') ++line_cnt;
+        float total_h = size * (1.0f + float(line_cnt - 1) * lh);
+        y -= total_h * 0.5f;
+    }
     if ((flags & PRIM_TEXT_VERTICAL) != 0u) {
         const float col_step = size * 1.35f;
         uint32_t col_idx = 0;
@@ -2266,6 +2288,16 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     out_packet.font_atlas_h       = font.height;
     out_packet.font_atlas_is_sdf  = font.is_sdf ? 1u : 0u;
     out_packet.font_atlas_version = font.version;
+    if (!prog.custom_shaders.empty()) {
+        const char** sptrs = arena.alloc<const char*>(prog.custom_shaders.size());
+        if (sptrs) {
+            for (size_t si = 0; si < prog.custom_shaders.size(); ++si) {
+                sptrs[si] = prog.custom_shaders[si].c_str();
+            }
+            out_packet.custom_shaders      = sptrs;
+            out_packet.custom_shader_count = static_cast<uint32_t>(prog.custom_shaders.size());
+        }
+    }
 
     constexpr uint32_t MAX_LAYERS = 128;
     constexpr uint32_t MAX_POST   = 64;

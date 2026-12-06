@@ -72,7 +72,7 @@ enum class OpCode : uint8_t {
     END_LAYER,       // []
     CLEAR_LAYER,     // [] -> pops (rgba_u32)
     BEGIN_CLIP,      // []
-    END_CLIP_SHAPE,  // []
+    END_CLIP_SHAPE,  // [u8 invert_flag]
     END_CLIP,        // []
 
     DRAW_RECT,         // [u8 flags] -> pops (x, y, w, h, fill, stroke, stroke_w, feather, grad_pow, grad_angle, corner_r)
@@ -102,6 +102,7 @@ enum class OpCode : uint8_t {
 
     // Post-Processing & Captions
     POST_OP,         // [u8 post_op_type] -> pops (color_u32, p0, p1, p2, p3)
+    POST_SHADER,     // [u16 shader_idx]  -> pops (p0, p1, p2, p3)
     CAPTION,         // [u16 str_idx] -> pops (t0, t1)
     TRACE,           // [u16 str_idx] -> pops f32 and logs on frame 0
 
@@ -209,6 +210,7 @@ struct CompiledProgram {
     std::vector<std::string>        imported_files;
     std::string                     font_path;
     std::vector<std::string>        font_paths; // [0]=default, [1..7]=named font slots
+    std::vector<std::string>        custom_shaders; // GLSL fragment shaders for post { shader(...) }
     AudioTrackDef                   audio;
 
     float total_duration() const noexcept {

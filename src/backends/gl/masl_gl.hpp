@@ -101,6 +101,13 @@ private:
     };
     CachedLayerSlot cached_layers_[MAX_CACHED_LAYERS]{};
     uint64_t        render_seq_ = 0;
+    struct CustomShaderSlot {
+        const char* src_ptr = nullptr;
+        uint32_t    prog    = 0;
+        int         uTex = -1, uResolution = -1, uTime = -1, uParams = -1;
+    };
+    static constexpr uint32_t MAX_CUSTOM_SHADERS = 16;
+    CustomShaderSlot custom_shaders_[MAX_CUSTOM_SHADERS]{};
 
     void create_fallback_font_atlas();
     void sync_font_atlas_if_needed(const FramePacket& pkt);

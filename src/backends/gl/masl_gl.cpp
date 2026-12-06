@@ -984,7 +984,7 @@ void main() {
     }
     if (uHasClip != 0) {
         float maskA = texture(uClipTex, gl_FragCoord.xy / max(uResolution, vec2(1.0))).r;
-        col.a *= maskA;
+        col.a *= (uHasClip == 2) ? (1.0 - maskA) : maskA;
     }
     if (col.a <= 0.001) discard;
     oColor = col;
@@ -1429,6 +1429,25 @@ void main() {
         vec3 prev   = (puv.x >= 0.0 && puv.x <= 1.0 && puv.y >= 0.0 && puv.y <= 1.0)
                         ? texture(uBloomTex, puv).rgb * decay : vec3(0.0);
         col.rgb = max(col.rgb, prev);
+    } else if (uOp == 15) {
+        // Refract: params = (strength_px, scale, seed, mode)
+        // mode 0 = faceted glass fracture refraction, mode 1 = CRT barrel warp
+        float str = uParams.x;
+        if (uParams.w > 0.5) {
+            vec2 q = uv * 2.0 - 1.0;
+            float r2 = dot(q, q);
+            vec2 duv = 0.5 + 0.5 * q * (1.0 + str * 0.01 * r2);
+            col = (duv.x >= 0.0 && duv.x <= 1.0 && duv.y >= 0.0 && duv.y <= 1.0) ? texture(uTex, duv) : vec4(0.0, 0.0, 0.0, 1.0);
+        } else {
+            float sc = max(2.0, uParams.y > 0.0 ? uParams.y : 14.0);
+            vec2 cell = floor(uv * sc);
+            float h1 = hash13(vec3(cell, uParams.z + 1.7)) - 0.5;
+            float h2 = hash13(vec3(cell, uParams.z + 9.3)) - 0.5;
+            vec2 off = vec2(h1, h2) * (str / max(uResolution, vec2(1.0)));
+            col.r = texture(uTex, clamp(uv + off * 1.15, 0.0, 1.0)).r;
+            col.g = texture(uTex, clamp(uv + off,        0.0, 1.0)).g;
+            col.b = texture(uTex, clamp(uv + off * 0.85, 0.0, 1.0)).b;
+        }
     }
     oColor = col;
 }
@@ -1572,6 +1591,7 @@ OpenGLRenderer::~OpenGLRenderer() {
     glDeleteProgram(post_prog_);
     glDeleteProgram(trans_prog_);
     glDeleteProgram(blur_prog_);
+    for (auto& cs : custom_shaders_) { if (cs.prog) { glDeleteProgram(cs.prog); cs.prog = 0; } }
     glDeleteProgram(shade_prog_);
     glDeleteTextures(1, &fallback_tex_);
     glDeleteTextures(1, &font_tex_);
@@ -1884,7 +1904,7 @@ void OpenGLRenderer::draw_layer_cmds(const FramePacket& pkt,
         if (first.type == static_cast<uint32_t>(PrimType::EndClipShape)) {
             glBindFramebuffer(GL_FRAMEBUFFER, target_fbo);
             glUniform1i(sdf_u_.uIsClipPass, 0);
-            glUniform1i(sdf_u_.uHasClip, 1);
+            glUniform1i(sdf_u_.uHasClip, (first.flags & 1u) ? 2 : 1);
             ++cursor;
             continue;
         }
@@ -2021,6 +2041,37 @@ void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
 
                 std::swap(dst_fbo, ping_fbo_);
                 std::swap(dst_tex, ping_tex_);
+            }
+            continue;
+        }
+
+        if (P.op == PostOpType::CustomShader) {
+            uint32_t sidx = P.pad0;
+            if (sidx < pkt.custom_shader_count && sidx < MAX_CUSTOM_SHADERS && pkt.custom_shaders && pkt.custom_shaders[sidx]) {
+                auto& slot = custom_shaders_[sidx];
+                if (slot.src_ptr != pkt.custom_shaders[sidx] || slot.prog == 0) {
+                    if (slot.prog) glDeleteProgram(slot.prog);
+                    slot.prog = compile_program(kFullScreenVS, pkt.custom_shaders[sidx]);
+                    slot.src_ptr = pkt.custom_shaders[sidx];
+                    if (slot.prog) {
+                        slot.uTex        = glGetUniformLocation(slot.prog, "uTex");
+                        slot.uResolution = glGetUniformLocation(slot.prog, "uResolution");
+                        slot.uTime       = glGetUniformLocation(slot.prog, "uTime");
+                        slot.uParams     = glGetUniformLocation(slot.prog, "uParams");
+                    }
+                }
+                if (slot.prog) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+                    glUseProgram(slot.prog);
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, dst_tex);
+                    if (slot.uTex >= 0)        glUniform1i(slot.uTex, 0);
+                    if (slot.uResolution >= 0) glUniform2f(slot.uResolution, float(width_), float(height_));
+                    if (slot.uTime >= 0)       glUniform1f(slot.uTime, pkt.time_sec);
+                    if (slot.uParams >= 0)     glUniform4fv(slot.uParams, 1, P.params);
+                    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                    std::swap(dst_fbo, ping_fbo_);
+                    std::swap(dst_tex, ping_tex_);
+                }
             }
             continue;
         }

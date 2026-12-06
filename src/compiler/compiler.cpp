@@ -1663,10 +1663,26 @@ private:
     }
 
     void parse_clip() {
+        uint8_t invert_flag = 0;
+        if (match(TokKind::LParen)) {
+            while (!check(TokKind::RParen) && !check(TokKind::End)) {
+                const Token& k = expect(TokKind::Ident, "Expected clip option");
+                expect(TokKind::Colon, "Expected ':'");
+                if (k.text == "invert") {
+                    const Token& b = expect(TokKind::Ident, "Expected true or false");
+                    if (b.text == "true") invert_flag = 1;
+                } else {
+                    error("Unknown clip option: " + k.text);
+                }
+                match(TokKind::Comma);
+            }
+            expect(TokKind::RParen, "Expected ')'");
+        }
         emit_op(OpCode::BEGIN_CLIP);
         ++barrier_depth_;
         parse_block();
         emit_op(OpCode::END_CLIP_SHAPE);
+        emit_u8(invert_flag);
         parse_block();
         --barrier_depth_;
         emit_op(OpCode::END_CLIP);
@@ -1881,6 +1897,18 @@ private:
                 if (key_name == "dx" || key_name == "x") return 2;
                 if (key_name == "dy" || key_name == "y") return 3;
                 break;
+            case PostOpType::Refract:
+                if (key_name == "strength" || key_name == "amount") return 0;
+                if (key_name == "scale" || key_name == "cells") return 1;
+                if (key_name == "seed") return 2;
+                if (key_name == "mode") return 3;
+                break;
+            case PostOpType::CustomShader:
+                if (key_name == "p0") return 0;
+                if (key_name == "p1") return 1;
+                if (key_name == "p2") return 2;
+                if (key_name == "p3") return 3;
+                break;
         }
         error("Unknown post option '" + key_name + "'");
     }
@@ -1907,6 +1935,37 @@ private:
             else if (fn.text == "grade")           op_type = PostOpType::ColorGrade;
             else if (fn.text == "halftone_post")   op_type = PostOpType::HalftonePost;
             else if (fn.text == "trail")           op_type = PostOpType::Trail;
+            else if (fn.text == "refract")         op_type = PostOpType::Refract;
+            else if (fn.text == "shader") {
+                std::string spath = expect_string_or_var("Expected GLSL fragment shader path");
+                fs::path full_p = current_file_.empty() ? fs::path(spath) : (current_file_.parent_path() / spath);
+                std::ifstream sf(full_p);
+                if (!sf) error("Cannot open custom shader file: " + full_p.string());
+                std::stringstream sss; sss << sf.rdbuf();
+                uint16_t sidx = static_cast<uint16_t>(prog_.custom_shaders.size());
+                prog_.custom_shaders.push_back(sss.str());
+                uint8_t sp_slots[4];
+                for (int i = 0; i < 4; ++i) {
+                    sp_slots[i] = alloc_temp_local();
+                    emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sp_slots[i]);
+                }
+                int sp_pos = 0;
+                while (match(TokKind::Comma)) {
+                    if (check(TokKind::Ident) && idx_ + 1 < toks_.size() && toks_[idx_ + 1].kind == TokKind::Colon) {
+                        const Token& key = advance(); advance();
+                        int t_idx = map_post_named_arg(PostOpType::CustomShader, key.text);
+                        parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(sp_slots[t_idx]);
+                    } else {
+                        parse_expr();
+                        if (sp_pos < 4) { emit_op(OpCode::STORE_LOCAL); emit_u8(sp_slots[sp_pos++]); }
+                    }
+                }
+                expect(TokKind::RParen, "Expected ')' closing shader()");
+                for (int i = 0; i < 4; ++i) { emit_op(OpCode::LOAD_LOCAL); emit_u8(sp_slots[i]); }
+                emit_op(OpCode::POST_SHADER);
+                emit_u16(sidx);
+                continue;
+            }
             else error("Unknown post-processing op: " + fn.text);
 
             uint8_t col_slot = alloc_temp_local();
@@ -2856,6 +2915,9 @@ private:
             } else if (key.text == "vertical") {
                 const Token& b = expect(TokKind::Ident, "Expected true or false");
                 if (b.text == "true") flags |= PRIM_TEXT_VERTICAL;
+            } else if (key.text == "valign") {
+                const Token& va = expect(TokKind::Ident, "Expected top, middle, or baseline");
+                if (va.text == "middle" || va.text == "center") flags |= PRIM_VALIGN_MIDDLE;
             } else if (key.text == "fill_end" || key.text == "color_end") {
                 parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fend_slot);
                 has_ext_style = true; ext_style_flags |= 1u;
@@ -3703,32 +3765,7 @@ private:
     }
 
     void parse_color_expr() {
-        if (match(TokKind::LParen)) {
-            parse_color_expr();
-            expect(TokKind::RParen, "Expected ')'");
-            return;
-        }
-        if (check(TokKind::Color)) { emit_u32(advance().color_val); return; }
-        if (check(TokKind::Ident)) {
-            const Token& id = advance();
-            if (id.text == "transparent" || id.text == "none") {
-                emit_u32(0);
-                return;
-            }
-            if (check(TokKind::LParen) && try_parse_color_fn(id.text)) {
-                return;
-            }
-            auto lit = locals_.find(id.text);
-            if (lit != locals_.end()) {
-                emit_op(OpCode::LOAD_LOCAL);
-                emit_u8(lit->second);
-                return;
-            }
-            auto it = palette_.find(id.text);
-            if (it != palette_.end()) { emit_u32(it->second); return; }
-            error("Unknown color or variable: " + id.text);
-        }
-        error("Expected hex color, color expression, or palette identifier");
+        parse_expr();
     }
 
     void parse_expr() { parse_ternary(); }
@@ -3865,6 +3902,10 @@ private:
     }
 
     void parse_primary() {
+        if (check(TokKind::Color)) {
+            emit_u32(advance().color_val);
+            return;
+        }
         if (match(TokKind::KwKeyframes)) {
             expect(TokKind::LParen, "Expected '(' after keyframes");
             std::vector<EaseType> segment_eases;
@@ -4080,6 +4121,8 @@ private:
                 error("Undefined array: " + id.text);
             }
 
+            if (id.text == "transparent" || id.text == "none") { emit_u32(0); return; }
+            if (check(TokKind::LParen) && try_parse_color_fn(id.text)) { return; }
             if (id.text == "time")        { emit_op(OpCode::LOAD_SHOT_TIME); return; }
             if (id.text == "global_time") { emit_op(OpCode::LOAD_TIME); return; }
             if (id.text == "duration")    { emit_op(OpCode::LOAD_SHOT_DUR); return; }

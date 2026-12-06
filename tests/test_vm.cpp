@@ -562,7 +562,80 @@ shot "ext" (1.0s) {
         assert(pkt && pkt->command_count == 64);
     }
 
+    // Test 30: v0.6 first-class color variables and ternary color expressions
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                let flag = time > 0.5 ? 1.0 : 0.0
+                let c = flag > 0.5 ? #FF0000 : #0000FF
+                rect(0, 0, 100, 100, fill: c)
+                rect(100, 0, 100, 100, fill: flag > 0.5 ? #00FF00 : #FFFF00)
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt0 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.2f));
+        assert(pkt0 && pkt0->command_count == 2);
+        assert(pkt0->commands[0].fill_color == masl::pack_rgba(0, 0, 255, 255));
+        assert(pkt0->commands[1].fill_color == masl::pack_rgba(255, 255, 0, 255));
+        const auto* pkt1 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.8f));
+        assert(pkt1->commands[0].fill_color == masl::pack_rgba(255, 0, 0, 255));
+        assert(pkt1->commands[1].fill_color == masl::pack_rgba(0, 255, 0, 255));
+    }
+
+    // Test 31: v0.6 inverted clip mask (clip(invert: true)) and text-as-mask
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                clip(invert: true) {
+                    text("A", 960, 540, size: 200, align: center, valign: middle, color: #FFFFFF)
+                } {
+                    rect(0, 0, 1920, 1080, fill: #111111)
+                }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.1f));
+        assert(pkt && pkt->command_count == 5);
+        assert(pkt->commands[2].type == static_cast<uint32_t>(masl::PrimType::EndClipShape));
+        assert((pkt->commands[2].flags & 1u) != 0u);
+        assert((pkt->commands[1].flags & masl::PRIM_VALIGN_MIDDLE) != 0u);
+    }
+
+    // Test 32: v0.6 valign: middle shifts text Y upward by half height
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                text("A", 500, 500, size: 100, align: center, color: #FFFFFF)
+                text("A", 500, 500, size: 100, align: center, valign: middle, color: #FFFFFF)
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.1f));
+        assert(pkt && pkt->command_count == 2);
+        assert(std::fabs((pkt->commands[0].geom[1] - pkt->commands[1].geom[1]) - 50.0f) < 1.0f);
+    }
+
+    // Test 33: v0.6 post { refract(...) } glass refraction shader
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                rect(0, 0, 1920, 1080, fill: #222222)
+                post {
+                    refract(strength: 12, scale: 16, seed: 3, mode: 0)
+                }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.1f));
+        assert(pkt && pkt->post_count == 1 && pkt->post_passes[0].op == masl::PostOpType::Refract);
+        assert(std::fabs(pkt->post_passes[0].params[0] - 12.0f) < 1e-3f);
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 29 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 33 VM/compiler regression tests passed.\n");
     return 0;
 }

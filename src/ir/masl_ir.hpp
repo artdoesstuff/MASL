@@ -70,7 +70,8 @@ enum PrimFlags : uint32_t {
     PRIM_FILL_EVENODD   = 1 << 11,
     PRIM_CAP_BUTT       = 1 << 12,
     PRIM_CAP_SQUARE     = 1 << 13,
-    PRIM_TEXT_VERTICAL  = 1 << 14
+    PRIM_TEXT_VERTICAL  = 1 << 14,
+    PRIM_VALIGN_MIDDLE  = 1 << 15
 };
 
 constexpr uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noexcept {
@@ -175,7 +176,9 @@ enum class PostOpType : uint32_t {
     Glitch         = 11,
     ColorGrade     = 12,
     HalftonePost   = 13,
-    Trail          = 14
+    Trail          = 14,
+    Refract        = 15,
+    CustomShader   = 16
 };
 
 struct alignas(16) PostPass {
@@ -257,6 +260,8 @@ struct FramePacket {
 
     uint32_t          command_capacity;
     uint32_t          path_seg_capacity;
+    const char* const* custom_shaders;
+    uint32_t           custom_shader_count;
 };
 
 } // namespace masl
