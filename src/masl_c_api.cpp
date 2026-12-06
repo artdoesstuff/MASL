@@ -123,11 +123,13 @@ bool masl_compile_with_path(masl_engine_t* engine,
             if (need_font_rebake) break;
         }
     }
-    if (need_font_rebake) {
-        if (!masl::build_font_atlas_for_strings(engine->program.font_path,
-                                                engine->program.str_pool,
-                                                engine->font_atlas)) {
-            engine->last_error = "Failed to load font file: " + engine->program.font_path;
+    if (need_font_rebake || engine->program.font_paths.size() > 1) {
+        std::vector<std::string> fpaths = engine->program.font_paths;
+        if (fpaths.empty()) fpaths.push_back(engine->program.font_path);
+        if (!masl::build_font_atlas_for_fonts(fpaths,
+                                              engine->program.str_pool,
+                                              engine->font_atlas)) {
+            engine->last_error = "Failed to load font file(s)";
             return false;
         }
         engine->loaded_font_path = engine->program.font_path;

@@ -394,7 +394,110 @@ shot "ext" (1.0s) {
         assert(std::fabs(pkt->commands[2].xform[1] - 1.0f) < 1e-4f);
     }
 
+    // Test 21: v0.4 procedural pattern primitives (sunburst, stripes, halftone, grid_pattern, scanlines, rings_pattern)
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                sunburst(0, 0, 1920, 1080, cx: 960, cy: 540, rays: 16, rot: time * 20, color_a: #FFD84D, color_b: #FF7A59)
+                stripes(0, 0, 400, 400, period: 32, angle: 45, duty: 0.5, phase: time, color_a: #FFFFFF, color_b: #00000000)
+                halftone(0, 0, 400, 400, cell: 16, radius: 0.3, angle: 30, color: #FF3388)
+                grid_pattern(0, 0, 1920, 1080, cell: 64, line_w: 1.5, major_every: 4, color: #FFFFFF22, major_color: #FFFFFF55)
+                scanlines(0, 0, 1920, 1080, spacing: 6, thickness: 2, phase: time * 10, color: #00000044)
+                rings_pattern(0, 0, 1920, 1080, cx: 960, cy: 540, spacing: 90, line_w: 2.0, phase: time * 60, color: #88EEFF66)
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.5f));
+        assert(pkt && pkt->command_count == 6);
+        for (uint32_t i = 0; i < 6; ++i) {
+            assert(pkt->commands[i].type == static_cast<uint32_t>(masl::PrimType::Pattern));
+            assert(pkt->commands[i].asset_id == i);
+        }
+    }
+
+    // Test 22: v0.4 parametric primitives (star, poly, arc) and skew() transform
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                skew(15, 0)
+                star(400, 400, 80, 35, points: 5, rot: 12, fill: #FFCC00, stroke: #FFFFFF, stroke_width: 3)
+                poly(800, 400, 60, sides: 6, rot: 0, fill: #44DDFF)
+                arc(1200, 400, 70, 0, 270, stroke: #FF4488, stroke_width: 6, dash: 10, gap: 6)
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.2f));
+        assert(pkt && pkt->command_count == 3);
+        assert(pkt->commands[0].type == static_cast<uint32_t>(masl::PrimType::Path));
+        assert(pkt->commands[0].xform[2] > 0.25f);
+        assert(pkt->commands[1].type == static_cast<uint32_t>(masl::PrimType::Path));
+        assert(pkt->commands[2].type == static_cast<uint32_t>(masl::PrimType::Path));
+        assert((pkt->commands[2].flags & masl::PRIM_HAS_DASH) != 0);
+    }
+
+    // Test 23: v0.4 pulse() and since_last() beat/event array helpers
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            let beats = [0.5, 1.0, 1.5, 2.0]
+            shot "s" (3.0s) {
+                let p = pulse(time, beats, 0.2)
+                let sl = since_last(time, beats)
+                rect(p * 100, sl * 100, 10, 10, fill: #FFFFFF)
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 1.1f));
+        assert(pkt && pkt->command_count == 1);
+        assert(std::fabs(pkt->commands[0].geom[0] - 60.653f) < 0.5f);
+        assert(std::fabs(pkt->commands[0].geom[1] - 10.0f) < 0.2f);
+    }
+
+    // Test 24: v0.4 post-processing ops (zoom_blur, glitch, grade, halftone_post)
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                rect(0, 0, 1920, 1080, fill: #222233)
+                post {
+                    zoom_blur(strength: 0.12, cx: 0.5, cy: 0.5)
+                    glitch(amount: 14, seed: time * 30, slices: 16)
+                    grade(sat: 1.25, hue: 10, contrast: 1.08, lift: 0.02)
+                    halftone_post(cell: 8, strength: 0.25)
+                }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.5f));
+        assert(pkt && pkt->post_count == 4);
+        assert(pkt->post_passes[0].op == masl::PostOpType::ZoomBlur);
+        assert(pkt->post_passes[1].op == masl::PostOpType::Glitch);
+        assert(pkt->post_passes[2].op == masl::PostOpType::ColorGrade);
+        assert(pkt->post_passes[3].op == masl::PostOpType::HalftonePost);
+    }
+
+    // Test 25: v0.4 CpuLayerCache preserves multi-stop gradient AuxVec4 across cached frames
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                layer bg(cache: true) {
+                    gradient_rect(0, 0, 1920, 1080, stops: (#112233 @ 0.0, #445566 @ 0.5, #778899 @ 1.0), angle: 90)
+                }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt0 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.0f));
+        assert(pkt0 && pkt0->aux_count == 3);
+        const auto* pkt1 = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.5f));
+        assert(pkt1 && pkt1->aux_count == 3);
+        assert((pkt1->commands[0].flags & masl::PRIM_GRADIENT_MULTI) != 0);
+        assert((pkt1->commands[0].asset_id >> 16) == 3);
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 20 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 25 VM/compiler regression tests passed.\n");
     return 0;
 }

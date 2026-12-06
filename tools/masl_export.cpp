@@ -1,4 +1,5 @@
 #include "masl.h"
+#include "ir/masl_ir.hpp"
 
 #if defined(__APPLE__)
   #define GL_SILENCE_DEPRECATION
@@ -174,16 +175,21 @@ void upload_default_slot1_badge(masl_gl_renderer_t* gl) {
 }
 
 enum class ExportMode {
+    None,
     PngSequence,
     FfmpegMp4,
-    RawStdout
+    RawStdout,
+    ContactSheet
 };
 
 struct ExportOptions {
     fs::path    script_path;
-    ExportMode  mode             = ExportMode::PngSequence;
+    ExportMode  mode             = ExportMode::None;
     fs::path    png_dir          = "out_frames";
     fs::path    mp4_path         = "output.mp4";
+    fs::path    contact_path     = "contact_sheet.png";
+    uint32_t    grid_cols        = 4;
+    uint32_t    grid_rows        = 4;
     std::string ffmpeg_bin       = "ffmpeg";
     fs::path    audio_path;
     bool        has_audio        = false;
@@ -191,6 +197,8 @@ struct ExportOptions {
     bool        has_audio_offset = false;
     bool        check_only       = false;
     bool        json_out         = false;
+    float       safe_margin      = -1.0f;
+    float       check_step       = 0.20f;
     uint32_t    workers          = 0;
     uint32_t    width            = 0;
     uint32_t    height           = 0;
@@ -203,12 +211,16 @@ struct ExportOptions {
 void print_usage(const char* argv0) {
     std::fprintf(stderr,
         "Usage: %s <script.masl> [options]\n\n"
-        "Output Modes:\n"
-        "  --png-dir <dir>       Render PNG frame sequence (default: ./out_frames)\n"
-        "  --mp4 <file.mp4>      Pipe raw RGBA frames directly to FFmpeg (H.264 yuv420p)\n"
-        "  --raw-stdout          Write raw top-down RGBA8 frames to stdout\n"
-        "  --check               Compile and validate script without rendering\n"
-        "  --json                Emit machine-readable JSON for --check\n\n"
+        "Output Modes (one required):\n"
+        "  --mp4 <file.mp4>        Pipe raw RGBA frames directly to FFmpeg (H.264 yuv420p)\n"
+        "  --png-dir <dir>         Render PNG frame sequence into <dir>\n"
+        "  --contact-sheet <file>  Render a grid contact sheet PNG of sampled frames\n"
+        "  --grid <CxR>            Contact sheet grid dimensions (default: 4x4)\n"
+        "  --raw-stdout            Write raw top-down RGBA8 frames to stdout\n"
+        "  --check                 Compile and validate script without rendering\n"
+        "  --safe-margin <px>      With --check, lint text glyph bounds against edge margin\n"
+        "  --check-step <sec>      Sampling step for --safe-margin (default: 0.20s)\n"
+        "  --json                  Emit machine-readable JSON for --check\n\n"
         "Render & Template Options:\n"
         "  --width <px>          Override output width\n"
         "  --height <px>         Override output height\n"
@@ -241,8 +253,23 @@ bool parse_args(int argc, char** argv, ExportOptions& opts) {
             opts.mp4_path = argv[++i];
         } else if (arg == "--raw-stdout") {
             opts.mode = ExportMode::RawStdout;
+        } else if (arg == "--contact-sheet" && i + 1 < argc) {
+            opts.mode = ExportMode::ContactSheet;
+            opts.contact_path = argv[++i];
+        } else if (arg == "--grid" && i + 1 < argc) {
+            std::string g = argv[++i];
+            auto x = g.find('x');
+            if (x == std::string::npos) x = g.find('X');
+            if (x != std::string::npos) {
+                opts.grid_cols = std::max(1u, static_cast<uint32_t>(std::strtoul(g.substr(0, x).c_str(), nullptr, 10)));
+                opts.grid_rows = std::max(1u, static_cast<uint32_t>(std::strtoul(g.substr(x + 1).c_str(), nullptr, 10)));
+            }
         } else if (arg == "--check") {
             opts.check_only = true;
+        } else if (arg == "--safe-margin" && i + 1 < argc) {
+            opts.safe_margin = std::strtof(argv[++i], nullptr);
+        } else if (arg == "--check-step" && i + 1 < argc) {
+            opts.check_step = std::max(0.01f, std::strtof(argv[++i], nullptr));
         } else if (arg == "--json") {
             opts.json_out = true;
         } else if (arg == "--workers" && i + 1 < argc) {
@@ -281,7 +308,14 @@ bool parse_args(int argc, char** argv, ExportOptions& opts) {
             return false;
         }
     }
-    return !opts.script_path.empty();
+    if (opts.script_path.empty()) return false;
+    if (!opts.check_only && opts.mode == ExportMode::None) {
+        std::fprintf(stderr,
+            "[masl_export] No output mode specified. Pass --mp4 <out.mp4>, --png-dir <dir>, "
+            "--contact-sheet <out.png>, --raw-stdout, or --check.\n");
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -358,17 +392,63 @@ int main(int argc, char** argv) {
 
     masl_info_t info = masl_get_info(engine);
     if (opts.check_only) {
+        uint32_t safe_violations = 0;
+        uint32_t frames_linted   = 0;
+        if (opts.safe_margin >= 0.0f) {
+            const float end_t = (opts.duration_sec >= 0.0f)
+                                    ? std::min(info.total_duration_sec, opts.start_sec + opts.duration_sec)
+                                    : info.total_duration_sec;
+            for (float t = opts.start_sec; t <= end_t + 1e-4f; t += opts.check_step) {
+                float tc = std::min(t, std::max(0.0f, info.total_duration_sec - 0.001f));
+                const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(engine, tc));
+                if (!pkt) {
+                    std::fprintf(stderr, "[masl_export] VM eval error at t=%.3fs: %s\n", tc, masl_get_error(engine));
+                    masl_destroy(engine);
+                    return 1;
+                }
+                ++frames_linted;
+                for (uint32_t c = 0; c < pkt->command_count; ++c) {
+                    const masl::DrawCmd& cmd = pkt->commands[c];
+                    if (cmd.type != static_cast<uint32_t>(masl::PrimType::Glyph)) continue;
+                    float alpha = static_cast<float>((cmd.fill_color >> 24) & 0xFFu) / 255.0f;
+                    if (alpha < 0.22f) continue; // ignore decorative low-alpha watermarks
+                    float x0 = cmd.geom[0], y0 = cmd.geom[1];
+                    float x1 = x0 + cmd.geom[2], y1 = y0 + cmd.geom[3];
+                    float a = cmd.xform[0], b = cmd.xform[1], cc = cmd.xform[2];
+                    float d = cmd.xform[3], tx = cmd.xform[4], ty = cmd.xform[5];
+                    float xs[4] = { a*x0 + cc*y0 + tx, a*x1 + cc*y0 + tx, a*x0 + cc*y1 + tx, a*x1 + cc*y1 + tx };
+                    float ys[4] = { b*x0 + d*y0 + ty, b*x1 + d*y0 + ty, b*x0 + d*y1 + ty, b*x1 + d*y1 + ty };
+                    float xmin = std::min({xs[0], xs[1], xs[2], xs[3]});
+                    float xmax = std::max({xs[0], xs[1], xs[2], xs[3]});
+                    float ymin = std::min({ys[0], ys[1], ys[2], ys[3]});
+                    float ymax = std::max({ys[0], ys[1], ys[2], ys[3]});
+                    if (xmin < opts.safe_margin || xmax > float(info.width) - opts.safe_margin ||
+                        ymin < opts.safe_margin || ymax > float(info.height) - opts.safe_margin) {
+                        if (!opts.json_out && safe_violations < 25) {
+                            std::fprintf(stderr, "SAFE-MARGIN VIOLATION t=%6.2fs box=[%.1f..%.1f, %.1f..%.1f]\n",
+                                         tc, xmin, xmax, ymin, ymax);
+                        }
+                        ++safe_violations;
+                    }
+                }
+            }
+        }
         if (opts.json_out) {
-            std::printf("{\"ok\":true,\"width\":%u,\"height\":%u,\"fps\":%.4f,\"duration\":%.4f,\"shots\":%u,\"assets\":%u}\n",
+            std::printf("{\"ok\":%s,\"width\":%u,\"height\":%u,\"fps\":%.4f,\"duration\":%.4f,\"shots\":%u,\"assets\":%u,\"frames_linted\":%u,\"safe_margin_violations\":%u}\n",
+                        safe_violations == 0 ? "true" : "false",
                         info.width, info.height, info.fps, info.total_duration_sec,
-                        info.shot_count, info.asset_count);
+                        info.shot_count, info.asset_count, frames_linted, safe_violations);
         } else {
-            std::printf("OK: %s (%ux%u @ %.2ffps, %.2fs, %u shots, %u assets)\n",
+            std::printf("OK: %s (%ux%u @ %.2ffps, %.2fs, %u shots, %u assets",
                         script_path_str.c_str(), info.width, info.height,
                         info.fps, info.total_duration_sec, info.shot_count, info.asset_count);
+            if (opts.safe_margin >= 0.0f) {
+                std::printf(", %u frames linted, %u safe-margin violations", frames_linted, safe_violations);
+            }
+            std::printf(")\n");
         }
         masl_destroy(engine);
-        return 0;
+        return safe_violations > 0 ? 2 : 0;
     }
     const uint32_t out_w   = (opts.width > 0)  ? opts.width  : info.width;
     const uint32_t out_h   = (opts.height > 0) ? opts.height : info.height;
@@ -411,6 +491,59 @@ int main(int argc, char** argv) {
     masl_gl_renderer_t* gl = masl_gl_create(out_w, out_h);
     upload_default_slot1_badge(gl);
     masl_gl_sync_assets(gl, engine);
+
+    if (opts.mode == ExportMode::ContactSheet) {
+        const uint32_t cols = std::max(1u, opts.grid_cols);
+        const uint32_t rows = std::max(1u, opts.grid_rows);
+        const uint32_t total_cells = cols * rows;
+        const uint32_t cell_w = std::max(1u, out_w / cols);
+        const uint32_t cell_h = std::max(1u, out_h / rows);
+        const uint32_t sheet_w = cell_w * cols;
+        const uint32_t sheet_h = cell_h * rows;
+        std::vector<uint8_t> sheet(size_t(sheet_w) * size_t(sheet_h) * 4, 24);
+        std::vector<uint8_t> frame_buf(size_t(out_w) * size_t(out_h) * 4);
+
+        bool cs_ok = true;
+        for (uint32_t idx = 0; idx < total_cells; ++idx) {
+            const float frac = (total_cells > 1) ? (float(idx) + 0.5f) / float(total_cells) : 0.0f;
+            const float t = opts.start_sec + frac * total_d;
+            const void* packet = masl_eval_frame(engine, t);
+            if (!packet) { cs_ok = false; break; }
+            masl_gl_render(gl, packet);
+            if (!masl_gl_readback_rgba(gl, frame_buf.data())) { cs_ok = false; break; }
+
+            const uint32_t gx = (idx % cols) * cell_w;
+            const uint32_t gy = (idx / cols) * cell_h;
+            for (uint32_t dy = 0; dy < cell_h; ++dy) {
+                const uint32_t sy = std::min(out_h - 1, (dy * out_h) / cell_h);
+                for (uint32_t dx = 0; dx < cell_w; ++dx) {
+                    const uint32_t sx = std::min(out_w - 1, (dx * out_w) / cell_w);
+                    const uint8_t* sp = &frame_buf[(size_t(sy) * out_w + sx) * 4];
+                    uint8_t* dp = &sheet[(size_t(gy + dy) * sheet_w + (gx + dx)) * 4];
+                    if (dx == 0 || dy == 0) {
+                        dp[0] = 30; dp[1] = 30; dp[2] = 36; dp[3] = 255;
+                    } else {
+                        dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+                    }
+                }
+            }
+        }
+        if (cs_ok) {
+            cs_ok = write_rgba_png(opts.contact_path, sheet_w, sheet_h, sheet.data());
+        }
+        masl_gl_destroy(gl);
+        glfwDestroyWindow(hidden_win);
+        glfwTerminate();
+        masl_destroy(engine);
+        if (cs_ok) {
+            std::fprintf(stderr, "[masl_export] Contact sheet (%ux%u, %ux%u grid) -> %s\n",
+                         sheet_w, sheet_h, cols, rows, opts.contact_path.string().c_str());
+            return 0;
+        }
+        std::fprintf(stderr, "[masl_export] Failed writing contact sheet: %s\n",
+                     opts.contact_path.string().c_str());
+        return 1;
+    }
 
     FILE* pipe_out = nullptr;
     if (opts.mode == ExportMode::PngSequence) {

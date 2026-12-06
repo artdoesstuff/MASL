@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(melovio VERSION 0.2.0 LANGUAGES C CXX)
+project(melovio VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +81,7 @@ endif()
 if(MASL_BUILD_TOOLS)
     add_executable(masl_export tools/masl_export.cpp)
     target_link_libraries(masl_export PRIVATE melovio glfw)
+    target_include_directories(masl_export PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 endif()
 
 if(MASL_BUILD_TESTS)

@@ -17,6 +17,7 @@ struct CpuCachedLayer {
     uint32_t             clear_color = 0;
     std::vector<DrawCmd> cmds;
     std::vector<PathSeg> segs;
+    std::vector<AuxVec4> auxs;
 };
 
 struct CpuLayerCache {
@@ -40,7 +41,8 @@ struct CpuLayerCache {
     }
     void store(uint64_t key, bool has_clear, uint32_t clear_color,
                const DrawCmd* cmds_ptr, uint32_t c_count,
-               const PathSeg* segs_ptr, uint32_t s_base, uint32_t s_count) {
+               const PathSeg* segs_ptr, uint32_t s_base, uint32_t s_count,
+               const AuxVec4* auxs_ptr = nullptr, uint32_t a_base = 0, uint32_t a_count = 0) {
         if (key == 0 || c_count == 0) return;
         CpuCachedLayer* target = nullptr;
         for (auto& s : slots) {
@@ -62,8 +64,24 @@ struct CpuLayerCache {
             if (c.type == static_cast<uint32_t>(PrimType::Path)) {
                 c.params[0] -= float(s_base);
             }
+            if ((c.flags & PRIM_GRADIENT_MULTI) != 0u && a_count > 0) {
+                uint32_t off = (c.asset_id & 0xFFFFu);
+                uint32_t cnt = (c.asset_id >> 16u) & 0xFFFFu;
+                if (off >= a_base) off -= a_base;
+                c.asset_id = (off & 0xFFFFu) | ((cnt & 0xFFFFu) << 16u);
+            }
+            uint32_t sh_idx = (c.flags >> 16u) & 0xFFFFu;
+            if (sh_idx > 0u && a_count > 0 && sh_idx > a_base) {
+                sh_idx -= a_base;
+                c.flags = (c.flags & 0xFFFFu) | ((sh_idx & 0xFFFFu) << 16u);
+            }
         }
         target->segs.assign(segs_ptr + s_base, segs_ptr + s_base + s_count);
+        if (auxs_ptr && a_count > 0) {
+            target->auxs.assign(auxs_ptr + a_base, auxs_ptr + a_base + a_count);
+        } else {
+            target->auxs.clear();
+        }
     }
 };
 
@@ -94,6 +112,12 @@ void emit_text_glyph_cmds(const FontAtlas& font,
                           DrawCmd* cmds, uint32_t& cmd_count, uint32_t max_cmds,
                           float tracking = 0.0f,
                           float line_height = 1.25f,
-                          float max_width = 0.0f) noexcept;
+                          float max_width = 0.0f,
+                          uint8_t font_slot = 0,
+                          uint32_t stroke_color = 0,
+                          float stroke_width = 0.0f,
+                          float shadow_dx = 0.0f,
+                          float shadow_dy = 0.0f,
+                          uint32_t shadow_color = 0) noexcept;
 
 } // namespace masl

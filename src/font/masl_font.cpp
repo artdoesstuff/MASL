@@ -601,17 +601,45 @@ float FontAtlas::get_kerning(uint32_t prev_cp, uint32_t cur_cp, float size) cons
     return kerning[a * CHAR_COUNT + b] * size;
 }
 
-float FontAtlas::measure_text(std::string_view text, float size) const noexcept {
+uint32_t map_vertical_punct(uint32_t cp) noexcept {
+    switch (cp) {
+        case 0x300Cu: return 0xFE41u; // 「 -> ﹁
+        case 0x300Du: return 0xFE42u; // 」 -> ﹂
+        case 0x300Eu: return 0xFE43u; // 『 -> ﹃
+        case 0x300Fu: return 0xFE44u; // 』 -> ﹄
+        case 0x2026u: return 0xFE19u; // … -> ︙
+        case 0xFF08u: return 0xFE35u; // （ -> ︵
+        case 0xFF09u: return 0xFE36u; // ） -> ︶
+        case 0x3010u: return 0xFE3Bu; // 【 -> ︻
+        case 0x3011u: return 0xFE3Cu; // 】 -> ︼
+        default:      return cp;
+    }
+}
+
+const GlyphMetric& FontAtlas::lookup_glyph_slot(uint32_t cp, uint8_t font_slot) const noexcept {
+    if (font_slot > 0) {
+        const uint32_t key = (uint32_t(font_slot) << 21) | (cp & 0x1FFFFFu);
+        auto it = std::lower_bound(
+            extra_glyphs.begin(), extra_glyphs.end(), key,
+            [](const ExtraGlyph& g, uint32_t k) { return g.cp < k; });
+        if (it != extra_glyphs.end() && it->cp == key) {
+            return it->metric;
+        }
+    }
+    return lookup_glyph(cp);
+}
+
+float FontAtlas::measure_text(std::string_view text, float size, uint8_t font_slot) const noexcept {
     if (text.empty() || size <= 0.0f) return 0.0f;
     float total = 0.0f;
     uint32_t prev_cp = 0;
     size_t i = 0;
     while (i < text.size()) {
         const uint32_t cp = next_utf8_cp(text, i);
-        if (prev_cp != 0) {
+        if (prev_cp != 0 && font_slot == 0) {
             total += get_kerning(prev_cp, cp, size);
         }
-        total += lookup_glyph(cp).xadvance * size;
+        total += lookup_glyph_slot(cp, font_slot).xadvance * size;
         prev_cp = cp;
     }
     return total;
@@ -648,6 +676,8 @@ bool build_font_atlas_for_strings(const std::string& explicit_font_path,
             uint32_t cp = next_utf8_cp(s, i);
             if (cp >= 127u) {
                 extra_cps.push_back(cp);
+                uint32_t vcp = map_vertical_punct(cp);
+                if (vcp != cp) extra_cps.push_back(vcp);
                 if (cjk_probe == 0 && cp >= 0x2E80u) {
                     cjk_probe = cp;
                 }
@@ -696,6 +726,89 @@ bool build_font_atlas_for_strings(const std::string& explicit_font_path,
     }
     build_fallback_font_atlas(out_atlas);
     out_atlas.version = next_ver;
+    return true;
+}
+
+bool build_font_atlas_for_fonts(const std::vector<std::string>& font_paths,
+                                const std::vector<std::string>& strings,
+                                FontAtlas& out_atlas) {
+    const std::string primary = font_paths.empty() ? std::string{} : font_paths[0];
+    if (!build_font_atlas_for_strings(primary, strings, out_atlas)) {
+        return false;
+    }
+    if (font_paths.size() <= 1) {
+        return true;
+    }
+
+    // Bake additional named font slots [1..7] and stack them vertically into the single SDF atlas
+    struct SubAtlas { uint8_t slot; FontAtlas atlas; };
+    std::vector<SubAtlas> subs;
+    uint32_t total_w = out_atlas.width;
+    uint32_t total_h = out_atlas.height;
+
+    for (size_t si = 1; si < font_paths.size() && si < 8; ++si) {
+        if (font_paths[si].empty()) continue;
+        FontAtlas tmp;
+        if (!build_font_atlas_for_strings(font_paths[si], strings, tmp)) {
+            return false;
+        }
+        if (tmp.width > total_w) total_w = tmp.width;
+        total_h += tmp.height;
+        subs.push_back({static_cast<uint8_t>(si), std::move(tmp)});
+    }
+    if (subs.empty()) return true;
+
+    std::vector<uint8_t> combined(size_t(total_w) * size_t(total_h), 0);
+    auto blit_sub = [&](const FontAtlas& src, uint32_t y_off) {
+        for (uint32_t y = 0; y < src.height; ++y) {
+            std::memcpy(&combined[size_t(y_off + y) * total_w],
+                        &src.pixels[size_t(y) * src.width],
+                        src.width);
+        }
+    };
+    auto remap_m = [&](GlyphMetric& m, uint32_t src_w, uint32_t src_h, uint32_t y_off) {
+        const float sx = float(src_w) / float(total_w);
+        const float sy = float(src_h) / float(total_h);
+        const float yo = float(y_off) / float(total_h);
+        m.u0 *= sx; m.u1 *= sx;
+        m.v0 = m.v0 * sy + yo;
+        m.v1 = m.v1 * sy + yo;
+    };
+
+    const uint32_t orig_w = out_atlas.width;
+    const uint32_t orig_h = out_atlas.height;
+    blit_sub(out_atlas, 0);
+    for (uint32_t g = 0; g < FontAtlas::CHAR_COUNT; ++g) {
+        remap_m(out_atlas.glyphs[g], orig_w, orig_h, 0);
+    }
+    for (ExtraGlyph& eg : out_atlas.extra_glyphs) {
+        remap_m(eg.metric, orig_w, orig_h, 0);
+    }
+
+    uint32_t cur_y = orig_h;
+    for (auto& sub : subs) {
+        blit_sub(sub.atlas, cur_y);
+        const uint32_t slot_bits = uint32_t(sub.slot) << 21;
+        for (uint32_t g = 0; g < FontAtlas::CHAR_COUNT; ++g) {
+            GlyphMetric m = sub.atlas.glyphs[g];
+            remap_m(m, sub.atlas.width, sub.atlas.height, cur_y);
+            out_atlas.extra_glyphs.push_back({slot_bits | (FontAtlas::FIRST_CHAR + g), m});
+        }
+        for (const ExtraGlyph& eg : sub.atlas.extra_glyphs) {
+            if (eg.cp >= 0x200000u) continue;
+            GlyphMetric m = eg.metric;
+            remap_m(m, sub.atlas.width, sub.atlas.height, cur_y);
+            out_atlas.extra_glyphs.push_back({slot_bits | (eg.cp & 0x1FFFFFu), m});
+        }
+        cur_y += sub.atlas.height;
+    }
+
+    std::sort(out_atlas.extra_glyphs.begin(), out_atlas.extra_glyphs.end(),
+              [](const ExtraGlyph& a, const ExtraGlyph& b) { return a.cp < b.cp; });
+    out_atlas.width  = total_w;
+    out_atlas.height = total_h;
+    out_atlas.pixels = std::move(combined);
+    out_atlas.version++;
     return true;
 }
 

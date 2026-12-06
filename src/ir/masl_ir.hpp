@@ -50,7 +50,8 @@ enum class PrimType : uint32_t {
     Noise        = 8,
     BeginClip    = 9,
     EndClipShape = 10,
-    EndClip      = 11
+    EndClip      = 11,
+    Pattern      = 12
 };
 
 enum PrimFlags : uint32_t {
@@ -166,7 +167,11 @@ enum class PostOpType : uint32_t {
     Letterbox      = 6,
     Bloom          = 7,
     Vignette       = 8,
-    Contrast       = 9
+    Contrast       = 9,
+    ZoomBlur       = 10,
+    Glitch         = 11,
+    ColorGrade     = 12,
+    HalftonePost   = 13
 };
 
 struct alignas(16) PostPass {

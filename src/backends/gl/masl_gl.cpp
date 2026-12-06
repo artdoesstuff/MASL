@@ -359,7 +359,7 @@ void main() {
     } else if (vType == 3u) {
         bmin = t3.xy - vec2(t3.z + pad);
         bmax = t3.xy + vec2(t3.z + pad);
-    } else if (vType == 5u || vType == 6u || vType == 8u) {
+    } else if (vType == 5u || vType == 6u || vType == 8u || vType == 12u) {
         bmin = t3.xy;
         bmax = t3.xy + t3.zw;
     } else if (vType == 7u) {
@@ -593,12 +593,91 @@ vec4 eval_prim() {
         return vec4(vFillCol.rgb, vFillCol.a * n * wgt);
     }
 
+    if (vType == 12u) {
+        vec2 lp = vLocalPos;
+        vec2 center = vGeom.xy + vGeom.zw * 0.5;
+        float aaP = 1.0 / max(vPixelScale, 0.001);
+        if (vAssetId == 0u) {
+            // Sunburst: params = (cx, cy, rays, rot_rad), feather = soft
+            vec2 d = lp - vParams.xy;
+            float ang = atan(d.y, d.x) - vParams.w;
+            float rays = max(2.0, vParams.z);
+            float sector = fract(ang * rays / 6.28318530718);
+            float soft = max(0.015, vFeather);
+            float m = smoothstep(0.5 - soft, 0.5 + soft, sector) * (1.0 - smoothstep(1.0 - soft, 1.0, sector));
+            return mix(vFillCol, vStrokeCol, m);
+        } else if (vAssetId == 1u) {
+            // Stripes: params = (period, angle_rad, duty, phase)
+            float per = max(2.0, vParams.x);
+            vec2 dir = vec2(cos(vParams.y), sin(vParams.y));
+            float u = fract((dot(lp - center, dir) / per) + vParams.w);
+            float duty = clamp(vParams.z, 0.05, 0.95);
+            float e = max(aaP / per, 0.002);
+            float m = smoothstep(duty - e, duty + e, u);
+            return mix(vFillCol, vStrokeCol, m);
+        } else if (vAssetId == 2u) {
+            // Halftone: params = (cell, radius_ratio, angle_rad, unused)
+            float cell = max(4.0, vParams.x);
+            float ca = cos(vParams.z), sa = sin(vParams.z);
+            vec2 rp = mat2(ca, -sa, sa, ca) * (lp - center);
+            vec2 gv = fract(rp / cell) - 0.5;
+            float dist = length(gv) * cell;
+            float rad = clamp(vParams.y, 0.02, 0.65) * cell;
+            float dotA = 1.0 - smoothstep(rad - aaP, rad + aaP, dist);
+            return mix(vStrokeCol, vFillCol, dotA);
+        } else if (vAssetId == 3u) {
+            // Grid: params = (cell, line_w, major_every, unused)
+            float cell = max(4.0, vParams.x);
+            float lw = max(0.5, vParams.y) * 0.5;
+            vec2 p = lp - vGeom.xy;
+            vec2 gp = abs(mod(p + cell * 0.5, cell) - cell * 0.5);
+            float dMin = min(gp.x, gp.y);
+            float minorA = 1.0 - smoothstep(lw - aaP * 0.5, lw + aaP * 0.5, dMin);
+            vec4 outC = vec4(vFillCol.rgb, vFillCol.a * minorA);
+            float majN = vParams.z;
+            if (majN >= 2.0) {
+                float mcell = cell * majN;
+                vec2 mp = abs(mod(p + mcell * 0.5, mcell) - mcell * 0.5);
+                float dMaj = min(mp.x, mp.y);
+                float majA = (1.0 - smoothstep(lw * 1.4 - aaP * 0.5, lw * 1.4 + aaP * 0.5, dMaj)) * vStrokeCol.a;
+                float a = majA + outC.a * (1.0 - majA);
+                outC = (a > 1e-5) ? vec4((vStrokeCol.rgb * majA + outC.rgb * outC.a * (1.0 - majA)) / a, a) : vec4(0.0);
+            }
+            return outC;
+        } else if (vAssetId == 4u) {
+            // Scanlines: params = (spacing, thickness, phase, unused)
+            float sp = max(2.0, vParams.x);
+            float th = clamp(vParams.y, 0.5, sp);
+            float yv = mod(lp.y + vParams.z, sp);
+            float m = 1.0 - smoothstep(th - aaP, th + aaP, yv);
+            return vec4(vFillCol.rgb, vFillCol.a * m);
+        } else {
+            // Rings: params = (cx, cy, spacing, line_w), feather = phase
+            float sp = max(4.0, vParams.z);
+            float lw = max(0.5, vParams.w) * 0.5;
+            float dist = length(lp - vParams.xy);
+            float rv = abs(mod(dist - vFeather + sp * 0.5, sp) - sp * 0.5);
+            float m = 1.0 - smoothstep(lw - aaP * 0.5, lw + aaP * 0.5, rv);
+            return vec4(vFillCol.rgb, vFillCol.a * m);
+        }
+    }
+
     if (vType == 5u) {
         float sampleVal = texture(uFontAtlas, vUV).r;
         float alpha = sampleVal;
         if (uFontIsSdf != 0) {
             float w = clamp(fwidth(sampleVal) * 0.55, 0.001, 0.42);
             alpha = smoothstep(0.5 - w, 0.5 + w, sampleVal);
+            if ((vFlags & 2u) != 0u && vFeather > 0.001) {
+                float sw = clamp(vFeather * 4.2, 0.01, 0.44);
+                float strokeA = smoothstep(0.5 - sw - w, 0.5 - sw + w, sampleVal) * vStrokeCol.a;
+                float fillA   = alpha * vFillCol.a;
+                float outA    = fillA + strokeA * (1.0 - fillA);
+                vec3  outRgb  = (outA > 1e-5)
+                    ? (vFillCol.rgb * fillA + vStrokeCol.rgb * strokeA * (1.0 - fillA)) / outA
+                    : vec3(0.0);
+                return vec4(outRgb, outA);
+            }
         }
         return vec4(vFillCol.rgb, vFillCol.a * alpha);
     }
@@ -1267,6 +1346,53 @@ void main() {
         vec3 c = clamp(col.rgb, 0.0, 1.0);
         vec3 s = c * c * (3.0 - 2.0 * c);
         col.rgb = mix(c, s, amt);
+    } else if (uOp == 10) {
+        // ZoomBlur: params = (strength, cx_norm, cy_norm, unused)
+        float str = clamp(uParams.x, 0.0, 0.5);
+        vec2 ctr = vec2(uParams.y > 0.0 ? uParams.y : 0.5, uParams.z > 0.0 ? uParams.z : 0.5);
+        vec2 dir = (uv - ctr) * str;
+        vec4 acc = vec4(0.0);
+        for (int i = 0; i < 12; ++i) {
+            float f = float(i) / 11.0;
+            acc += texture(uTex, clamp(uv - dir * f, 0.0, 1.0));
+        }
+        col = acc / 12.0;
+    } else if (uOp == 11) {
+        // Glitch: params = (amount_px, seed, slices, unused)
+        float amt = uParams.x;
+        float slices = max(4.0, uParams.z > 0.0 ? uParams.z : 18.0);
+        float band = floor(uv.y * slices);
+        float h = hash13(vec3(band, uParams.y, 7.13));
+        float shift = (h > 0.68) ? ((hash13(vec3(band, uParams.y, 19.7)) - 0.5) * 2.0 * amt / max(uResolution.x, 1.0)) : 0.0;
+        float rgbSplit = abs(shift) * 0.65;
+        col.r = texture(uTex, vec2(clamp(uv.x + shift + rgbSplit, 0.0, 1.0), uv.y)).r;
+        col.g = texture(uTex, vec2(clamp(uv.x + shift, 0.0, 1.0), uv.y)).g;
+        col.b = texture(uTex, vec2(clamp(uv.x + shift - rgbSplit, 0.0, 1.0), uv.y)).b;
+    } else if (uOp == 12) {
+        // ColorGrade: params = (sat, hue_deg, contrast, lift)
+        float sat = (uParams.x > 0.0) ? uParams.x : 1.0;
+        float hue = uParams.y * 0.01745329252;
+        float con = (uParams.z > 0.0) ? uParams.z : 1.0;
+        float lift = uParams.w;
+        vec3 c = col.rgb + vec3(lift);
+        c = (c - 0.5) * con + 0.5;
+        float luma = dot(c, vec3(0.299, 0.587, 0.114));
+        c = mix(vec3(luma), c, sat);
+        if (abs(hue) > 1e-4) {
+            float ch = cos(hue), sh = sin(hue);
+            vec3 k = vec3(0.57735);
+            c = c * ch + cross(k, c) * sh + k * dot(k, c) * (1.0 - ch);
+        }
+        col.rgb = clamp(c, 0.0, 1.0);
+    } else if (uOp == 13) {
+        // HalftonePost: params = (cell_px, strength, unused, unused)
+        float cell = max(3.0, uParams.x > 0.0 ? uParams.x : 8.0);
+        float str = clamp(uParams.y > 0.0 ? uParams.y : 0.35, 0.0, 1.0);
+        vec2 gv = fract(gl_FragCoord.xy / cell) - 0.5;
+        float luma = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+        float r = sqrt(clamp(1.0 - luma, 0.0, 1.0)) * 0.48;
+        float dotM = 1.0 - smoothstep(r - 0.06, r + 0.06, length(gv));
+        col.rgb = mix(col.rgb, col.rgb * (1.0 - 0.55 * dotM), str);
     }
     oColor = col;
 }
