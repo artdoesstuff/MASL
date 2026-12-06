@@ -1,6 +1,6 @@
 # MASL
 
-**Melovio Animation Scripting Language** — a deterministic C++17 bytecode VM and OpenGL 3.3 SDF motion-graphics engine for music videos, kinetic typography, and procedural 2D/2.5D animation.
+**Motion Animation Scripting Language** — a deterministic C++17 bytecode VM and OpenGL 3.3 SDF motion-graphics engine for music videos, kinetic typography, and procedural 2D/2.5D animation.
 
 Write human-readable `.masl` scripts with beat/bar timing, reusable rigs, procedural pattern shaders, CJK vertical typography, 3D layer perspective, inverted stencil clips, and custom GLSL post-processing—then preview live with hot-reload in `masl_player` or render straight to MP4 with `masl_export`.
 
