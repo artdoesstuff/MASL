@@ -497,7 +497,72 @@ shot "ext" (1.0s) {
         assert((pkt1->commands[0].asset_id >> 16) == 3);
     }
 
+    // Test 26: v0.5 text() vertical gradient fill_end, 3D extrude, and double outer_stroke
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                text("A", 960, 540, size: 120, color: #FFFFFF, fill_end: #FF2E7A,
+                     stroke: #FFFFFF, stroke_width: 3, outer_stroke: #220618, outer_stroke_width: 5,
+                     extrude: (8, 10, #12030C))
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.2f));
+        assert(pkt && pkt->command_count > 15 && pkt->aux_count >= 1);
+        const auto& last = pkt->commands[pkt->command_count - 1];
+        assert((last.flags & masl::PRIM_GRADIENT_V) != 0 && last.asset_id == 1u);
+    }
+
+    // Test 27: v0.5 layer 3D perspective (persp_x, persp_y, fov)
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                layer card(persp_x: 18, persp_y: -22, fov: 1.4) {
+                    rect(400, 200, 1120, 680, fill: #FF2E7A)
+                }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.2f));
+        assert(pkt && pkt->layer_count == 1);
+        assert(std::fabs(pkt->layers[0].persp_x - 18.0f) < 1e-3f);
+        assert(std::fabs(pkt->layers[0].persp_y - (-22.0f)) < 1e-3f);
+        assert(std::fabs(pkt->layers[0].persp_fov - 1.4f) < 1e-3f);
+    }
+
+    // Test 28: v0.5 frame-feedback motion trail post-pass
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                circle(960, 540, r: 80, fill: #FF2E7A)
+                post {
+                    trail(decay: 0.82, zoom: 1.02, dx: 2, dy: -1)
+                }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.2f));
+        assert(pkt && pkt->post_count == 1 && pkt->post_passes[0].op == masl::PostOpType::Trail);
+        assert(std::fabs(pkt->post_passes[0].params[0] - 0.82f) < 1e-3f);
+    }
+
+    // Test 29: v0.5 native procedural particle emitter
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                particles(64, seed: 7, vx: 40, vy: -90, size: 8, shape: confetti, color: #FF2E7A, color_b: #FFD166)
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.5f));
+        assert(pkt && pkt->command_count == 64);
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 25 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 29 VM/compiler regression tests passed.\n");
     return 0;
 }

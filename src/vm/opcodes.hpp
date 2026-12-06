@@ -88,6 +88,8 @@ enum class OpCode : uint8_t {
     DRAW_STAR,         // [u16 flags] -> pops (cx, cy, r_out, r_in, pts, rot_deg, fill, stroke, stroke_w, sh_idx)
     DRAW_POLY,         // [u16 flags] -> pops (cx, cy, r, sides, rot_deg, fill, stroke, stroke_w, sh_idx)
     DRAW_ARC,          // [u16 flags] -> pops (cx, cy, r, start_deg, end_deg, stroke, stroke_w, dash, gap, doff, sh_idx)
+    SET_TEXT_STYLE,    // [u8 style_flags] -> pops (fill_end, ext_dx, ext_dy, ext_col, out_st_col, out_st_w)
+    DRAW_PARTICLES,    // [u8 shape] -> pops (count, seed, x, y, w, h, vx, vy, size, col_a, col_b, t_val)
 
     // Vector Paths (polygons & quadratic/cubic Beziers)
     BEGIN_PATH,        // []

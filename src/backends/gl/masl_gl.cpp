@@ -665,21 +665,27 @@ vec4 eval_prim() {
     if (vType == 5u) {
         float sampleVal = texture(uFontAtlas, vUV).r;
         float alpha = sampleVal;
+        vec4 fillCol = vFillCol;
+        if ((vFlags & 8u) != 0u && vAssetId > 0u) {
+            vec4 botCol = texelFetch(uAuxBuf, int(vAssetId - 1u));
+            float gy = clamp((vLocalPos.y - vGeom.y) / max(vGeom.w, 1.0), 0.0, 1.0);
+            fillCol = mix(vFillCol, botCol, gy);
+        }
         if (uFontIsSdf != 0) {
             float w = clamp(fwidth(sampleVal) * 0.55, 0.001, 0.42);
             alpha = smoothstep(0.5 - w, 0.5 + w, sampleVal);
             if ((vFlags & 2u) != 0u && vFeather > 0.001) {
                 float sw = clamp(vFeather * 4.2, 0.01, 0.44);
                 float strokeA = smoothstep(0.5 - sw - w, 0.5 - sw + w, sampleVal) * vStrokeCol.a;
-                float fillA   = alpha * vFillCol.a;
+                float fillA   = alpha * fillCol.a;
                 float outA    = fillA + strokeA * (1.0 - fillA);
                 vec3  outRgb  = (outA > 1e-5)
-                    ? (vFillCol.rgb * fillA + vStrokeCol.rgb * strokeA * (1.0 - fillA)) / outA
+                    ? (fillCol.rgb * fillA + vStrokeCol.rgb * strokeA * (1.0 - fillA)) / outA
                     : vec3(0.0);
                 return vec4(outRgb, outA);
             }
         }
-        return vec4(vFillCol.rgb, vFillCol.a * alpha);
+        return vec4(fillCol.rgb, fillCol.a * alpha);
     }
 
     if (vType == 6u) {
@@ -1159,6 +1165,7 @@ uniform float     uSwayPx;
 uniform float     uFlutterTime;
 uniform float     uOffsetX;
 uniform vec2      uResolution;
+uniform vec4      uPersp;
 in vec2 vUV;
 out vec4 oColor;
 
@@ -1191,6 +1198,26 @@ void main() {
 
     float U = max(uResolution.y / 480.0, 0.5);
     vec2 srcUV = vUV;
+    if (abs(uPersp.x) > 1e-4 || abs(uPersp.y) > 1e-4) {
+        float fov = max(uPersp.z, 0.35);
+        vec2 p = srcUV - vec2(0.5);
+        float ax = uPersp.x * 0.01745329252;
+        float ay = uPersp.y * 0.01745329252;
+        vec3 n = vec3(sin(ay) * cos(ax), -sin(ax), cos(ax) * cos(ay));
+        vec3 rd = vec3(p.x, p.y, fov);
+        float denom = dot(rd, n);
+        if (abs(denom) > 1e-4) {
+            float tHit = (fov * n.z) / denom;
+            if (tHit > 0.0) {
+                vec3 hit = rd * tHit - vec3(0.0, 0.0, fov);
+                vec3 uAxis = vec3(cos(ay), 0.0, -sin(ay));
+                vec3 vAxis = cross(n, uAxis);
+                srcUV = vec2(dot(hit, uAxis), dot(hit, vAxis)) + vec2(0.5);
+            } else {
+                srcUV = vec2(-2.0);
+            }
+        }
+    }
     if (abs(uOffsetX) > 1e-4 || abs(uSwayPx) > 1e-4 || uFlutterTime > 1e-4) {
         float py_frac = 1.0 - vUV.y;
         float ys = py_frac * uResolution.y;
@@ -1393,6 +1420,15 @@ void main() {
         float r = sqrt(clamp(1.0 - luma, 0.0, 1.0)) * 0.48;
         float dotM = 1.0 - smoothstep(r - 0.06, r + 0.06, length(gv));
         col.rgb = mix(col.rgb, col.rgb * (1.0 - 0.55 * dotM), str);
+    } else if (uOp == 14) {
+        // Trail: uBloomTex holds previous frame trail buffer
+        float decay = clamp(uParams.x > 0.0 ? uParams.x : 0.78, 0.0, 0.98);
+        float zm    = (uParams.y > 0.05) ? uParams.y : 1.0;
+        vec2 off    = vec2(uParams.z, uParams.w) / max(uResolution, vec2(1.0));
+        vec2 puv    = (uv - vec2(0.5)) / zm + vec2(0.5) - off;
+        vec3 prev   = (puv.x >= 0.0 && puv.x <= 1.0 && puv.y >= 0.0 && puv.y <= 1.0)
+                        ? texture(uBloomTex, puv).rgb * decay : vec3(0.0);
+        col.rgb = max(col.rgb, prev);
     }
     oColor = col;
 }
@@ -1575,6 +1611,7 @@ void OpenGLRenderer::cache_uniform_locations() {
     blend_u_.uFlutterTime = glGetUniformLocation(blend_prog_, "uFlutterTime");
     blend_u_.uOffsetX     = glGetUniformLocation(blend_prog_, "uOffsetX");
     blend_u_.uResolution  = glGetUniformLocation(blend_prog_, "uResolution");
+    blend_u_.uPersp       = glGetUniformLocation(blend_prog_, "uPersp");
 
     post_u_.uTex        = glGetUniformLocation(post_prog_, "uTex");
     post_u_.uBloomTex   = glGetUniformLocation(post_prog_, "uBloomTex");
@@ -1746,6 +1783,10 @@ void OpenGLRenderer::rebuild_targets() {
     make_fbo(width_, height_, clip_fbo_,    clip_tex_, GL_R8, GL_RED, GL_UNSIGNED_BYTE);
     make_fbo(bloom_w_, bloom_h_, bloom_a_fbo_, bloom_a_tex_);
     make_fbo(bloom_w_, bloom_h_, bloom_b_fbo_, bloom_b_tex_);
+    make_fbo(width_, height_, trail_fbo_, trail_tex_);
+    glBindFramebuffer(GL_FRAMEBUFFER, trail_fbo_);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
     const GLsizeiptr pbo_bytes = static_cast<GLsizeiptr>(width_) * static_cast<GLsizeiptr>(height_) * 4;
     for (int i = 0; i < 2; ++i) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo_[i]);
@@ -1765,6 +1806,7 @@ void OpenGLRenderer::destroy_targets() {
     if (clip_fbo_)    { glDeleteFramebuffers(1, &clip_fbo_);    glDeleteTextures(1, &clip_tex_);    }
     if (bloom_a_fbo_) { glDeleteFramebuffers(1, &bloom_a_fbo_); glDeleteTextures(1, &bloom_a_tex_); }
     if (bloom_b_fbo_) { glDeleteFramebuffers(1, &bloom_b_fbo_); glDeleteTextures(1, &bloom_b_tex_); }
+    if (trail_fbo_)   { glDeleteFramebuffers(1, &trail_fbo_);   glDeleteTextures(1, &trail_tex_); }
     layer_fbo_ = scene_fbo_ = shot_b_fbo_ = ping_fbo_ = temp_fbo_ = clip_fbo_ = bloom_a_fbo_ = bloom_b_fbo_ = 0;
 }
 
@@ -1953,6 +1995,7 @@ void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
         glUniform1f(blend_u_.uFlutterTime, L.flutter_time);
         glUniform1f(blend_u_.uOffsetX, L.offset_x);
         glUniform2f(blend_u_.uResolution, float(width_), float(height_));
+        glUniform4f(blend_u_.uPersp, L.persp_x, L.persp_y, L.persp_fov, 0.0f);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
         std::swap(dst_fbo, ping_fbo_);
@@ -1979,6 +2022,33 @@ void OpenGLRenderer::render_shot_to_target(const FramePacket& pkt,
                 std::swap(dst_fbo, ping_fbo_);
                 std::swap(dst_tex, ping_tex_);
             }
+            continue;
+        }
+
+        if (P.op == PostOpType::Trail) {
+            if (pkt.frame_index == 0) {
+                glBindFramebuffer(GL_FRAMEBUFFER, trail_fbo_);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+            glUseProgram(post_prog_);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, dst_tex);
+            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, trail_tex_);
+            glUniform1i(post_u_.uTex, 0);
+            glUniform1i(post_u_.uBloomTex, 1);
+            glUniform2f(post_u_.uResolution, float(width_), float(height_));
+            glUniform1i(post_u_.uOp, static_cast<int>(PostOpType::Trail));
+            glUniform1i(post_u_.uFlipY, 0);
+            glUniform4fv(post_u_.uParams, 1, P.params);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            std::swap(dst_fbo, ping_fbo_);
+            std::swap(dst_tex, ping_tex_);
+            // Copy updated dst_tex into trail_fbo_ for next frame
+            glBindFramebuffer(GL_FRAMEBUFFER, trail_fbo_);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, dst_tex);
+            glUniform1i(post_u_.uOp, 0);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             continue;
         }
 

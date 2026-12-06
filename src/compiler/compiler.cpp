@@ -1567,6 +1567,9 @@ private:
         uint8_t flut_slot    = alloc_temp_local();
         uint8_t offx_slot    = alloc_temp_local();
         uint8_t gain_slot    = alloc_temp_local();
+        uint8_t px_slot      = alloc_temp_local();
+        uint8_t py_slot      = alloc_temp_local();
+        uint8_t pfov_slot    = alloc_temp_local();
 
         emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(opacity_slot);
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(blur_slot);
@@ -1575,6 +1578,9 @@ private:
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(flut_slot);
         emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(offx_slot);
         emit_f32(1.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(gain_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(px_slot);
+        emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(py_slot);
+        emit_f32(1.8f); emit_op(OpCode::STORE_LOCAL); emit_u8(pfov_slot);
 
         if (match(TokKind::LParen)) {
             while (!check(TokKind::RParen) && !check(TokKind::End)) {
@@ -1600,6 +1606,12 @@ private:
                     parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(blur_slot);
                 } else if (k.text == "dissolve") {
                     parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(diss_slot);
+                } else if (k.text == "persp_x") {
+                    parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(px_slot);
+                } else if (k.text == "persp_y") {
+                    parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(py_slot);
+                } else if (k.text == "fov" || k.text == "persp_fov") {
+                    parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(pfov_slot);
                 } else if (k.text == "sway") {
                     parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(sway_slot);
                 } else if (k.text == "flutter") {
@@ -1626,6 +1638,9 @@ private:
         emit_op(OpCode::LOAD_LOCAL); emit_u8(flut_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(offx_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(gain_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(px_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(py_slot);
+        emit_op(OpCode::LOAD_LOCAL); emit_u8(pfov_slot);
         emit_op(OpCode::BEGIN_LAYER);
         emit_u16(add_str(name.text));
         emit_u8(static_cast<uint8_t>(blend));
@@ -1860,6 +1875,12 @@ private:
                 if (key_name == "cell" || key_name == "size") return 0;
                 if (key_name == "strength" || key_name == "amount") return 1;
                 break;
+            case PostOpType::Trail:
+                if (key_name == "decay" || key_name == "amount") return 0;
+                if (key_name == "zoom") return 1;
+                if (key_name == "dx" || key_name == "x") return 2;
+                if (key_name == "dy" || key_name == "y") return 3;
+                break;
         }
         error("Unknown post option '" + key_name + "'");
     }
@@ -1885,6 +1906,7 @@ private:
             else if (fn.text == "glitch")          op_type = PostOpType::Glitch;
             else if (fn.text == "grade")           op_type = PostOpType::ColorGrade;
             else if (fn.text == "halftone_post")   op_type = PostOpType::HalftonePost;
+            else if (fn.text == "trail")           op_type = PostOpType::Trail;
             else error("Unknown post-processing op: " + fn.text);
 
             uint8_t col_slot = alloc_temp_local();
@@ -2154,6 +2176,8 @@ private:
             parse_poly();
         } else if (id.text == "arc") {
             parse_arc();
+        } else if (id.text == "particles") {
+            parse_particles();
         } else if (in_path_ && id.text == "move_to") {
             parse_expr(); expect(TokKind::Comma, "Expected ','"); parse_expr();
             expect(TokKind::RParen, "Expected ')'");
@@ -2745,6 +2769,14 @@ private:
         uint8_t shdx_slot  = alloc_temp_local();
         uint8_t shdy_slot  = alloc_temp_local();
         uint8_t shcol_slot = alloc_temp_local();
+        uint8_t fend_slot  = alloc_temp_local();
+        uint8_t edx_slot   = alloc_temp_local();
+        uint8_t edy_slot   = alloc_temp_local();
+        uint8_t ecol_slot  = alloc_temp_local();
+        uint8_t ostc_slot  = alloc_temp_local();
+        uint8_t ostw_slot  = alloc_temp_local();
+        bool    has_ext_style = false;
+        uint8_t ext_style_flags = 0u;
         uint16_t flags     = PRIM_HAS_FILL;
 
         emit_f32(0.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(track_slot);
@@ -2759,6 +2791,12 @@ private:
         emit_f32(0.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(shdx_slot);
         emit_f32(0.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(shdy_slot);
         emit_u32(0u);    emit_op(OpCode::STORE_LOCAL); emit_u8(shcol_slot);
+        emit_u32(0u);    emit_op(OpCode::STORE_LOCAL); emit_u8(fend_slot);
+        emit_f32(0.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(edx_slot);
+        emit_f32(0.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(edy_slot);
+        emit_u32(0u);    emit_op(OpCode::STORE_LOCAL); emit_u8(ecol_slot);
+        emit_u32(0u);    emit_op(OpCode::STORE_LOCAL); emit_u8(ostc_slot);
+        emit_f32(0.0f);  emit_op(OpCode::STORE_LOCAL); emit_u8(ostw_slot);
 
         while (match(TokKind::Comma)) {
             if (!check(TokKind::Ident) && !check(TokKind::KwFont)) {
@@ -2818,11 +2856,41 @@ private:
             } else if (key.text == "vertical") {
                 const Token& b = expect(TokKind::Ident, "Expected true or false");
                 if (b.text == "true") flags |= PRIM_TEXT_VERTICAL;
+            } else if (key.text == "fill_end" || key.text == "color_end") {
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(fend_slot);
+                has_ext_style = true; ext_style_flags |= 1u;
+            } else if (key.text == "extrude") {
+                expect(TokKind::LParen, "Expected '(' for extrude:(dx, dy, color)");
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(edx_slot);
+                expect(TokKind::Comma, "Expected ','");
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(edy_slot);
+                expect(TokKind::Comma, "Expected ','");
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(ecol_slot);
+                expect(TokKind::RParen, "Expected ')' closing extrude");
+                has_ext_style = true;
+            } else if (key.text == "outer_stroke") {
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(ostc_slot);
+                emit_f32(3.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(ostw_slot);
+                has_ext_style = true;
+            } else if (key.text == "outer_stroke_width") {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(ostw_slot);
+                has_ext_style = true;
             } else {
                 error("Unknown text option: " + key.text);
             }
         }
         expect(TokKind::RParen, "Expected ')'");
+
+        if (has_ext_style) {
+            emit_op(OpCode::LOAD_LOCAL); emit_u8(fend_slot);
+            emit_op(OpCode::LOAD_LOCAL); emit_u8(edx_slot);
+            emit_op(OpCode::LOAD_LOCAL); emit_u8(edy_slot);
+            emit_op(OpCode::LOAD_LOCAL); emit_u8(ecol_slot);
+            emit_op(OpCode::LOAD_LOCAL); emit_u8(ostc_slot);
+            emit_op(OpCode::LOAD_LOCAL); emit_u8(ostw_slot);
+            emit_op(OpCode::SET_TEXT_STYLE);
+            emit_u8(ext_style_flags);
+        }
 
         emit_op(OpCode::LOAD_LOCAL); emit_u8(track_slot);
         emit_op(OpCode::LOAD_LOCAL); emit_u8(lh_slot);
@@ -3382,6 +3450,50 @@ private:
             emit_op(OpCode::LOAD_LOCAL); emit_u8(sl);
         }
         emit_op(OpCode::DRAW_ARC); emit_u16(flags);
+    }
+
+    void parse_particles() {
+        TempScope tmp(*this);
+        uint8_t cnt_s = alloc_temp_local(), seed_s = alloc_temp_local();
+        uint8_t x_s = alloc_temp_local(), y_s = alloc_temp_local(), w_s = alloc_temp_local(), h_s = alloc_temp_local();
+        uint8_t vx_s = alloc_temp_local(), vy_s = alloc_temp_local(), sz_s = alloc_temp_local();
+        uint8_t ca_s = alloc_temp_local(), cb_s = alloc_temp_local(), t_s = alloc_temp_local();
+        auto init_f = [&](uint8_t sl, float v) { emit_f32(v); emit_op(OpCode::STORE_LOCAL); emit_u8(sl); };
+        auto init_c = [&](uint8_t sl, uint32_t c) { emit_u32(c); emit_op(OpCode::STORE_LOCAL); emit_u8(sl); };
+        parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(cnt_s);
+        init_f(seed_s, 1.0f); init_f(x_s, 0.0f); init_f(y_s, 0.0f); init_f(w_s, 1920.0f); init_f(h_s, 1080.0f);
+        init_f(vx_s, 0.0f); init_f(vy_s, -45.0f); init_f(sz_s, 6.0f);
+        init_c(ca_s, pack_rgba(255,255,255,180)); init_c(cb_s, 0u);
+        emit_op(OpCode::LOAD_TIME); emit_op(OpCode::STORE_LOCAL); emit_u8(t_s);
+        uint8_t shape = 0;
+        while (match(TokKind::Comma)) {
+            const Token& key = expect(TokKind::Ident, "Expected particles key");
+            expect(TokKind::Colon, "Expected ':'");
+            if (key.text == "seed")      { parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(seed_s); }
+            else if (key.text == "x")    { parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(x_s); }
+            else if (key.text == "y")    { parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(y_s); }
+            else if (key.text == "w")    { parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(w_s); }
+            else if (key.text == "h")    { parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(h_s); }
+            else if (key.text == "vx")   { parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(vx_s); }
+            else if (key.text == "vy")   { parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(vy_s); }
+            else if (key.text == "size") { parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(sz_s); }
+            else if (key.text == "t")    { parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(t_s); }
+            else if (key.text == "color" || key.text == "color_a") { parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(ca_s); }
+            else if (key.text == "color_b") { parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(cb_s); }
+            else if (key.text == "shape") {
+                const Token& sv = expect(TokKind::Ident, "Expected particle shape (circle, diamond, confetti, petal)");
+                if (sv.text == "diamond" || sv.text == "star") shape = 1;
+                else if (sv.text == "confetti" || sv.text == "rect") shape = 2;
+                else if (sv.text == "petal") shape = 3;
+                else shape = 0;
+            }
+            else error("Unknown particles key: " + key.text);
+        }
+        expect(TokKind::RParen, "Expected ')'");
+        for (uint8_t sl : {cnt_s, seed_s, x_s, y_s, w_s, h_s, vx_s, vy_s, sz_s, ca_s, cb_s, t_s}) {
+            emit_op(OpCode::LOAD_LOCAL); emit_u8(sl);
+        }
+        emit_op(OpCode::DRAW_PARTICLES); emit_u8(shape);
     }
 
     void parse_circle() {

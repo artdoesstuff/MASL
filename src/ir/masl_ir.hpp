@@ -156,6 +156,9 @@ struct LayerSlice {
     bool           cache_static;
     uint64_t       cache_key;
     float          alpha_gain;
+    float          persp_x;
+    float          persp_y;
+    float          persp_fov;
 };
 
 enum class PostOpType : uint32_t {
@@ -171,7 +174,8 @@ enum class PostOpType : uint32_t {
     ZoomBlur       = 10,
     Glitch         = 11,
     ColorGrade     = 12,
-    HalftonePost   = 13
+    HalftonePost   = 13,
+    Trail          = 14
 };
 
 struct alignas(16) PostPass {

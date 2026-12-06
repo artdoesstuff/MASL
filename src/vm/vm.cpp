@@ -350,6 +350,16 @@ bool eval_shot_slice(const CompiledProgram& prog,
     uint32_t layer_start_aux = 0;
     uint32_t    layer_ordinal = 0;
     PathBuilder pb{};
+    struct TextStyleExt {
+        bool     active      = false;
+        bool     has_grad    = false;
+        uint32_t fill_end    = 0;
+        float    ext_dx      = 0.0f;
+        float    ext_dy      = 0.0f;
+        uint32_t ext_col     = 0;
+        uint32_t out_st_col  = 0;
+        float    out_st_w    = 0.0f;
+    } text_ext{};
 
     float     stack[VirtualMachine::MAX_STACK];
     uint32_t  sp = 0;
@@ -412,6 +422,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
         L.cache_static = false;
         L.cache_key    = 0;
         L.alpha_gain   = 1.0f;
+        L.persp_x      = 0.0f;
+        L.persp_y      = 0.0f;
+        L.persp_fov    = 1.8f;
         layer_cache_hit = false;
         layer_start_seg = seg_count;
         layer_start_aux = aux_count;
@@ -988,6 +1001,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 auto     shade      = static_cast<LayerShadeMode>(read_u8());
                 uint8_t  cache_flag = read_u8();
                 uint32_t end_ip     = read_u32();
+                float    pfov       = pop();
+                float    py_deg     = pop();
+                float    px_deg     = pop();
                 float    gain       = pop();
                 float    off_x      = pop();
                 float    flutter    = pop();
@@ -1017,6 +1033,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 L.shade_mode   = shade;
                 L.cache_static = (cache_flag != 0);
                 L.alpha_gain   = std::max(0.0f, gain);
+                L.persp_x      = px_deg;
+                L.persp_y      = py_deg;
+                L.persp_fov    = std::max(0.3f, pfov);
                 uint64_t key   = prog.compile_id * 1099511628211ull;
                 key ^= uint64_t(shot_index + 1) * 0x9e3779b97f4a7c15ull;
                 key ^= uint64_t(layer_ordinal + 1) * 0xbf58476d1ce4e5b9ull;
@@ -1286,7 +1305,15 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 emit_text_glyph_cmds(font, prog.str_pool[str_idx], x, y, size, align,
                                      color, flags, xform_stack[xsp].m,
                                      cmds, cmd_count, max_cmds,
-                                     track, line_h, max_w, fslot, st_col, st_w, sh_dx, sh_dy, sh_col);
+                                     track, line_h, max_w, fslot, st_col, st_w, sh_dx, sh_dy, sh_col,
+                                     text_ext.fill_end, text_ext.active && text_ext.has_grad,
+                                     text_ext.active ? text_ext.ext_dx : 0.0f,
+                                     text_ext.active ? text_ext.ext_dy : 0.0f,
+                                     text_ext.active ? text_ext.ext_col : 0u,
+                                     text_ext.active ? text_ext.out_st_col : 0u,
+                                     text_ext.active ? text_ext.out_st_w : 0.0f,
+                                     auxs, &aux_count, max_aux);
+                text_ext.active = false;
                 break;
             }
 
@@ -1313,7 +1340,15 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 emit_text_glyph_cmds(font, sv, x, y, size, align,
                                      color, flags, xform_stack[xsp].m,
                                      cmds, cmd_count, max_cmds,
-                                     track, line_h, max_w, fslot, st_col, st_w, sh_dx, sh_dy, sh_col);
+                                     track, line_h, max_w, fslot, st_col, st_w, sh_dx, sh_dy, sh_col,
+                                     text_ext.fill_end, text_ext.active && text_ext.has_grad,
+                                     text_ext.active ? text_ext.ext_dx : 0.0f,
+                                     text_ext.active ? text_ext.ext_dy : 0.0f,
+                                     text_ext.active ? text_ext.ext_col : 0u,
+                                     text_ext.active ? text_ext.out_st_col : 0u,
+                                     text_ext.active ? text_ext.out_st_w : 0.0f,
+                                     auxs, &aux_count, max_aux);
+                text_ext.active = false;
                 break;
             }
 
@@ -1404,7 +1439,15 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 emit_text_glyph_cmds(font, std::string_view(buf, pos), x, y, size, align,
                                      color, flags, xform_stack[xsp].m,
                                      cmds, cmd_count, max_cmds,
-                                     track, line_h, max_w, fslot, st_col, st_w, sh_dx, sh_dy, sh_col);
+                                     track, line_h, max_w, fslot, st_col, st_w, sh_dx, sh_dy, sh_col,
+                                     text_ext.fill_end, text_ext.active && text_ext.has_grad,
+                                     text_ext.active ? text_ext.ext_dx : 0.0f,
+                                     text_ext.active ? text_ext.ext_dy : 0.0f,
+                                     text_ext.active ? text_ext.ext_col : 0u,
+                                     text_ext.active ? text_ext.out_st_col : 0u,
+                                     text_ext.active ? text_ext.out_st_w : 0.0f,
+                                     auxs, &aux_count, max_aux);
+                text_ext.active = false;
                 break;
             }
 
@@ -1618,6 +1661,98 @@ bool eval_shot_slice(const CompiledProgram& prog,
                             uint32_t packed = dlen | (glen << 11u) | (pbits << 22u);
                             std::memcpy(&c.params[3], &packed, 4);
                         }
+                    }
+                }
+                break;
+            }
+            case OpCode::SET_TEXT_STYLE: {
+                uint8_t sflags = read_u8();
+                text_ext.out_st_w   = pop();
+                text_ext.out_st_col = f32_to_u32_bits(pop());
+                text_ext.ext_col    = f32_to_u32_bits(pop());
+                text_ext.ext_dy     = pop();
+                text_ext.ext_dx     = pop();
+                text_ext.fill_end   = f32_to_u32_bits(pop());
+                text_ext.has_grad   = (sflags & 1u) != 0u;
+                text_ext.active     = true;
+                break;
+            }
+            case OpCode::DRAW_PARTICLES: {
+                uint8_t shape = read_u8();
+                float tv      = pop();
+                uint32_t col_b = f32_to_u32_bits(pop());
+                uint32_t col_a = f32_to_u32_bits(pop());
+                float sz_base  = std::max(1.0f, pop());
+                float vy       = pop();
+                float vx       = pop();
+                float bh       = std::max(1.0f, pop());
+                float bw       = std::max(1.0f, pop());
+                float by       = pop();
+                float bx       = pop();
+                float seed     = pop();
+                int count      = std::clamp(int(std::lround(pop())), 0, 512);
+                if (!ensure_layer()) return false;
+                auto h01 = [](float a, float b) noexcept {
+                    float v = std::sin(a * 127.1f + b * 311.7f) * 43758.5453f;
+                    return v - std::floor(v);
+                };
+                for (int i = 0; i < count && cmd_count < max_cmds; ++i) {
+                    float fi = float(i) + seed * 17.3f;
+                    float rx = h01(fi, 1.1f);
+                    float ry = h01(fi, 2.3f);
+                    float rs = 0.55f + 0.90f * h01(fi, 3.7f);
+                    float rc = h01(fi, 5.1f);
+                    float rph = h01(fi, 7.9f) * 6.2831853f;
+                    float px = bx + std::fmod(rx * bw + vx * tv * (0.6f + 0.8f * rs) + bw * 100.0f, bw);
+                    float py = by + std::fmod(ry * bh + vy * tv * (0.6f + 0.8f * rs) + bh * 100.0f, bh);
+                    px += std::sin(tv * (1.2f + rs) + rph) * (sz_base * 0.8f);
+                    float tw = 0.45f + 0.55f * (0.5f + 0.5f * std::sin(tv * (2.5f + 2.0f * rs) + rph));
+                    uint32_t ca = col_a, cb = ((col_b >> 24) > 0u) ? col_b : col_a;
+                    uint8_t r = uint8_t((ca & 0xFF) + int((cb & 0xFF) - (ca & 0xFF)) * rc);
+                    uint8_t g = uint8_t(((ca >> 8) & 0xFF) + int(((cb >> 8) & 0xFF) - ((ca >> 8) & 0xFF)) * rc);
+                    uint8_t b = uint8_t(((ca >> 16) & 0xFF) + int(((cb >> 16) & 0xFF) - ((ca >> 16) & 0xFF)) * rc);
+                    uint8_t a = uint8_t(float(((ca >> 24) & 0xFF) + int(((cb >> 24) & 0xFF) - ((ca >> 24) & 0xFF)) * rc) * tw);
+                    uint32_t col = pack_rgba(r, g, b, a);
+                    float rad = sz_base * rs;
+                    if (shape == 0) {
+                        DrawCmd& c = cmds[cmd_count++];
+                        std::memset(&c, 0, sizeof(DrawCmd));
+                        c.type = static_cast<uint32_t>(PrimType::Circle);
+                        c.flags = PRIM_HAS_FILL;
+                        c.fill_color = col;
+                        std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                        c.feather = 1.0f;
+                        c.geom[0] = px; c.geom[1] = py; c.geom[2] = rad; c.geom[3] = rad;
+                        c.params[0] = rad;
+                    } else if (shape == 2) {
+                        // Rotating confetti rect
+                        float ang = tv * (1.5f + rs * 2.0f) + rph;
+                        float cs = std::cos(ang), sn = std::sin(ang);
+                        Mat2D rot{{cs, sn, -sn, cs, px, py}};
+                        Mat2D xf = Mat2D::mul(xform_stack[xsp], rot);
+                        DrawCmd& c = cmds[cmd_count++];
+                        std::memset(&c, 0, sizeof(DrawCmd));
+                        c.type = static_cast<uint32_t>(PrimType::Rect);
+                        c.flags = PRIM_HAS_FILL;
+                        c.fill_color = col;
+                        std::memcpy(c.xform, xf.m, sizeof(c.xform));
+                        c.feather = 1.0f;
+                        c.geom[0] = -rad; c.geom[1] = -rad * 0.45f; c.geom[2] = rad * 2.0f; c.geom[3] = rad * 0.9f;
+                    } else {
+                        // Diamond / 4-pt petal
+                        float ang = (shape == 3) ? (tv * 1.4f + rph) : (0.785398f);
+                        float cs = std::cos(ang), sn = std::sin(ang);
+                        Mat2D rot{{cs, sn, -sn, cs, px, py}};
+                        Mat2D xf = Mat2D::mul(xform_stack[xsp], rot);
+                        DrawCmd& c = cmds[cmd_count++];
+                        std::memset(&c, 0, sizeof(DrawCmd));
+                        c.type = static_cast<uint32_t>(PrimType::Rect);
+                        c.flags = PRIM_HAS_FILL;
+                        c.fill_color = col;
+                        std::memcpy(c.xform, xf.m, sizeof(c.xform));
+                        c.feather = 1.0f;
+                        float aspect = (shape == 3) ? 0.55f : 1.0f;
+                        c.geom[0] = -rad; c.geom[1] = -rad * aspect; c.geom[2] = rad * 2.0f; c.geom[3] = rad * 2.0f * aspect;
                     }
                 }
                 break;
@@ -1950,12 +2085,47 @@ void emit_text_glyph_cmds(const FontAtlas& font,
                           float stroke_width,
                           float shadow_dx,
                           float shadow_dy,
-                          uint32_t shadow_color) noexcept {
+                          uint32_t shadow_color,
+                          uint32_t fill_end_color,
+                          bool has_fill_end,
+                          float extrude_dx,
+                          float extrude_dy,
+                          uint32_t extrude_color,
+                          uint32_t outer_stroke_color,
+                          float outer_stroke_width,
+                          AuxVec4* auxs,
+                          uint32_t* aux_count,
+                          uint32_t max_aux) noexcept {
     if (text.empty() || size <= 0.0f) return;
     if ((shadow_color >> 24) > 0u) {
         emit_text_glyph_pass(font, text, x + shadow_dx, y + shadow_dy, size, align,
                              shadow_color, flags, xform, cmds, cmd_count, max_cmds,
                              tracking, line_height, max_width, font_slot);
+    }
+    // 3D chunky block extrusion
+    if ((extrude_color >> 24) > 0u && (std::fabs(extrude_dx) > 0.25f || std::fabs(extrude_dy) > 0.25f)) {
+        const float dist = std::hypot(extrude_dx, extrude_dy);
+        const int steps = std::clamp(int(std::ceil(dist / 1.5f)), 2, 24);
+        for (int s = steps; s >= 1; --s) {
+            float f = float(s) / float(steps);
+            emit_text_glyph_pass(font, text, x + extrude_dx * f, y + extrude_dy * f, size, align,
+                                 extrude_color, flags, xform, cmds, cmd_count, max_cmds,
+                                 tracking, line_height, max_width, font_slot);
+        }
+    }
+    // Outer double-outline stroke
+    if (outer_stroke_width > 0.05f && (outer_stroke_color >> 24) > 0u) {
+        const float r_out = stroke_width + outer_stroke_width;
+        static constexpr float kDirs12[12][2] = {
+            {1.0f,0.0f},{0.866f,0.5f},{0.5f,0.866f},{0.0f,1.0f},
+            {-0.5f,0.866f},{-0.866f,0.5f},{-1.0f,0.0f},{-0.866f,-0.5f},
+            {-0.5f,-0.866f},{0.0f,-1.0f},{0.5f,-0.866f},{0.866f,-0.5f}
+        };
+        for (int d = 0; d < 12; ++d) {
+            emit_text_glyph_pass(font, text, x + kDirs12[d][0] * r_out, y + kDirs12[d][1] * r_out,
+                                 size, align, outer_stroke_color, flags, xform, cmds, cmd_count, max_cmds,
+                                 tracking, line_height, max_width, font_slot);
+        }
     }
     const bool use_sdf_stroke = (font.is_sdf && stroke_width > 0.05f && stroke_width <= size * 0.085f && (stroke_color >> 24) > 0u);
     if (!use_sdf_stroke && stroke_width > 0.0f && (stroke_color >> 24) > 0u) {
@@ -1973,13 +2143,25 @@ void emit_text_glyph_cmds(const FontAtlas& font,
     const uint32_t main_start = cmd_count;
     emit_text_glyph_pass(font, text, x, y, size, align, color, flags, xform,
                          cmds, cmd_count, max_cmds, tracking, line_height, max_width, font_slot);
-    if (use_sdf_stroke) {
-        const float norm_sw = stroke_width / std::max(size, 1.0f);
-        for (uint32_t k = main_start; k < cmd_count; ++k) {
-            if (cmds[k].type == static_cast<uint32_t>(PrimType::Glyph)) {
+    uint32_t grad_aux_id = 0u;
+    if (has_fill_end && auxs && aux_count && (*aux_count) < max_aux) {
+        AuxVec4& av = auxs[(*aux_count)++];
+        av.x = float((fill_end_color >>  0) & 0xFF) / 255.0f;
+        av.y = float((fill_end_color >>  8) & 0xFF) / 255.0f;
+        av.z = float((fill_end_color >> 16) & 0xFF) / 255.0f;
+        av.w = float((fill_end_color >> 24) & 0xFF) / 255.0f;
+        grad_aux_id = *aux_count; // 1-based index
+    }
+    for (uint32_t k = main_start; k < cmd_count; ++k) {
+        if (cmds[k].type == static_cast<uint32_t>(PrimType::Glyph)) {
+            if (use_sdf_stroke) {
                 cmds[k].flags       |= PRIM_HAS_STROKE;
                 cmds[k].stroke_color = stroke_color;
-                cmds[k].feather      = norm_sw;
+                cmds[k].feather      = stroke_width / std::max(size, 1.0f);
+            }
+            if (grad_aux_id > 0u) {
+                cmds[k].flags   |= PRIM_GRADIENT_V;
+                cmds[k].asset_id = grad_aux_id;
             }
         }
     }

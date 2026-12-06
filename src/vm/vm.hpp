@@ -118,6 +118,16 @@ void emit_text_glyph_cmds(const FontAtlas& font,
                           float stroke_width = 0.0f,
                           float shadow_dx = 0.0f,
                           float shadow_dy = 0.0f,
-                          uint32_t shadow_color = 0) noexcept;
+                          uint32_t shadow_color = 0,
+                          uint32_t fill_end_color = 0,
+                          bool has_fill_end = false,
+                          float extrude_dx = 0.0f,
+                          float extrude_dy = 0.0f,
+                          uint32_t extrude_color = 0,
+                          uint32_t outer_stroke_color = 0,
+                          float outer_stroke_width = 0.0f,
+                          AuxVec4* auxs = nullptr,
+                          uint32_t* aux_count = nullptr,
+                          uint32_t max_aux = 0) noexcept;
 
 } // namespace masl
