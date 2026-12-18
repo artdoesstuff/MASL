@@ -672,8 +672,9 @@ vec4 eval_prim() {
             fillCol = mix(vFillCol, botCol, gy);
         }
         if (uFontIsSdf != 0) {
-            float w = clamp(fwidth(sampleVal) * 0.55, 0.001, 0.42);
-            alpha = smoothstep(0.5 - w, 0.5 + w, sampleVal);
+            const float edge = 128.0 / 255.0;
+            float w = clamp(fwidth(sampleVal) * 0.50, 0.001, 0.25);
+            alpha = smoothstep(edge - w, edge + w, sampleVal);
             if ((vFlags & 2u) != 0u && vFeather > 0.001) {
                 float sw = clamp(vFeather * 4.2, 0.01, 0.44);
                 float strokeA = smoothstep(0.5 - sw - w, 0.5 - sw + w, sampleVal) * vStrokeCol.a;

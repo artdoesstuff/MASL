@@ -365,11 +365,11 @@ bool try_bake_ttf(const fs::path& font_path,
     if (unit_scale <= 0.0f) return false;
 
     const bool large_atlas = (extra_cps.size() > 40);
-    const float    BAKE_PX = large_atlas ? 56.0f : 64.0f;
-    constexpr int  SDF_PAD = 6;
-    const uint32_t ATLAS_W = large_atlas ? 2048u : 1024u;
-    const uint32_t ATLAS_H = large_atlas ? 2048u : 1024u;
-    constexpr uint32_t GUTTER = 2;
+    const float    BAKE_PX = large_atlas ? 144.0f : 96.0f;
+    const int      SDF_PAD = large_atlas ? 12 : 8;
+    const uint32_t ATLAS_W = large_atlas ? 4096u : 2048u;
+    const uint32_t ATLAS_H = large_atlas ? 4096u : 2048u;
+    constexpr uint32_t GUTTER = 4;
 
     const float bake_scale = stbtt_ScaleForPixelHeight(&font, BAKE_PX);
 
