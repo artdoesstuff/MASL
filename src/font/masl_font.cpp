@@ -466,6 +466,17 @@ bool try_bake_ttf(const fs::path& font_path,
         out_atlas.extra_glyphs.push_back(eg);
     }
 
+    // Drop the rows no glyph uses. Named fonts are stacked into one texture, and full-size
+    // atlases for more than four of them would exceed the usual 16384 px texture limit.
+    const uint32_t used_h = std::min(ATLAS_H, pen_y + row_h + GUTTER);
+    if (used_h < ATLAS_H) {
+        const float v_scale = float(ATLAS_H) / float(used_h);
+        for (GlyphMetric& m : out_atlas.glyphs) { m.v0 *= v_scale; m.v1 *= v_scale; }
+        for (ExtraGlyph& eg : out_atlas.extra_glyphs) { eg.metric.v0 *= v_scale; eg.metric.v1 *= v_scale; }
+        out_atlas.height = used_h;
+        out_atlas.pixels.resize(size_t(ATLAS_W) * size_t(used_h));
+    }
+
     for (uint32_t a = 0; a < FontAtlas::CHAR_COUNT; ++a) {
         for (uint32_t b = 0; b < FontAtlas::CHAR_COUNT; ++b) {
             int k = stbtt_GetCodepointKernAdvance(

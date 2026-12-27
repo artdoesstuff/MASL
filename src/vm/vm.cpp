@@ -2299,7 +2299,7 @@ static void emit_text_glyph_pass(const FontAtlas& font,
                     while (we < para.size() && para[we] != ' ') ++we;
                     if (we == ws) { p = we; break; }
                     std::string_view cand = para.substr(line_start, we - line_start);
-                    if (line_end > line_start && measure_span(font, cand, size, tracking) > max_width) {
+                    if (line_end > line_start && measure_span(font, cand, size, tracking, font_slot) > max_width) {
                         break;
                     }
                     line_end = we;
@@ -2307,7 +2307,7 @@ static void emit_text_glyph_pass(const FontAtlas& font,
                 }
                 emit_text_line(font, para.substr(line_start, line_end - line_start),
                                x, y + font.ascent_of(font_slot) * size + float(line_idx) * size * lh,
-                               size, align, tracking, color, flags, xform, cmds, cmd_count, max_cmds);
+                               size, align, tracking, color, flags, xform, cmds, cmd_count, max_cmds, font_slot);
                 ++line_idx;
             }
             if (para.empty()) ++line_idx;
