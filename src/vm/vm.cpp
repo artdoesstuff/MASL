@@ -730,7 +730,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
             }
             case OpCode::PULSE: {
                 float decay  = std::max(pop(), 0.001f);
-                uint32_t aid = static_cast<uint32_t>(std::max(0.0f, pop()));
+                uint32_t aid = f32_to_u32_bits(pop());
                 float tv     = pop();
                 float out    = 0.0f;
                 if (aid < prog.arrays.size()) {
@@ -750,7 +750,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 break;
             }
             case OpCode::SINCE_LAST: {
-                uint32_t aid = static_cast<uint32_t>(std::max(0.0f, pop()));
+                uint32_t aid = f32_to_u32_bits(pop());
                 float tv     = pop();
                 float out    = 999.0f;
                 if (aid < prog.arrays.size()) {

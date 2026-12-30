@@ -812,7 +812,30 @@ shot "ext" (1.0s) {
         assert(std::strstr(masl_get_error(eng), "p16") != nullptr);
     }
 
+    // Test 42: pulse() and since_last() read the array they are given, not always the first one
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            let first  = [0.25]
+            let second = [0.5, 1.0, 1.5]
+            let third  = [0.75]
+            let words  = ["a", "b"]
+            fn since(arr, t) { return since_last(t, arr) }
+            shot "s" (3.0s) {
+                rect(since_last(time, first), since_last(time, second), since_last(time, third), since(second, time), fill: #FFFFFF)
+                rect(pulse(time, first, 0.2), pulse(time, second, 0.2), pulse(time, third, 0.2), since_last(time, words), fill: #FFFFFF)
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 1.1f));
+        assert(pkt && pkt->command_count == 2);
+        const float since[4] = {0.85f, 0.1f, 0.35f, 0.1f};
+        for (int i = 0; i < 4; ++i) assert(std::fabs(pkt->commands[0].geom[i] - since[i]) < 1e-4f);
+        for (int i = 0; i < 3; ++i) assert(std::fabs(pkt->commands[1].geom[i] - std::exp(-since[i] / 0.2f)) < 1e-4f);
+        assert(pkt->commands[1].geom[3] == 999.0f);  // a string array holds no times
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 41 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 42 VM/compiler regression tests passed.\n");
     return 0;
 }
