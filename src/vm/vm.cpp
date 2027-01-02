@@ -1,5 +1,6 @@
 #include "vm.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -168,6 +169,7 @@ inline float eval_ease(EaseType type, float t) noexcept {
                 return n1 * u * u + 0.984375f;
             }
         }
+        case EaseType::FirstCurve: break;
     }
     return t;
 }
@@ -202,6 +204,13 @@ inline float u32_bits_to_f32(uint32_t u) noexcept {
     float v = 0.0f;
     std::memcpy(&v, &u, sizeof(v));
     return v;
+}
+
+inline float eval_ease(const CompiledProgram& prog, EaseType type, float t) noexcept {
+    const size_t curve = static_cast<size_t>(type) - static_cast<size_t>(EaseType::FirstCurve);     // huge for the named ones
+    if (curve >= prog.ease_curves.size()) return eval_ease(type, t);
+    const auto& c = prog.ease_curves[curve];
+    return eval_cubic_bezier(std::clamp(t, 0.0f, 1.0f), c[0], c[1], c[2], c[3]);
 }
 
 static std::string_view resolve_str_handle(const CompiledProgram& prog, uint32_t h, char utf8_buf[8]) noexcept {
@@ -265,6 +274,80 @@ inline float pack_dash_f32(float dash_len, float gap_len, float dash_offset) noe
     uint32_t packed = d11 | (g11 << 11u) | (p10 << 22u);
     return u32_to_f32_bits(packed);
 }
+
+/// The box of a DrawCmd in its own coordinates: x0, y0, x1, y1.
+inline std::array<float, 4> own_box(const DrawCmd& c) noexcept {
+    const float* g = c.geom;
+    switch (static_cast<PrimType>(c.type)) {
+        case PrimType::Circle: return {g[0] - g[2], g[1] - g[2], g[0] + g[2], g[1] + g[2]};
+        case PrimType::Line:   return {std::min(g[0], g[2]), std::min(g[1], g[3]), std::max(g[0], g[2]), std::max(g[1], g[3])};
+        case PrimType::Path:   return {g[0], g[1], g[2], g[3]};
+        default:               return {g[0], g[1], g[0] + g[2], g[1] + g[3]};
+    }
+}
+
+/// Turns and sizes what one drawing call made, around its middle. `page` is the transform that it was drawn under.
+void place_element(DrawCmd* first, DrawCmd* last, const Mat2D& page, float turn, float size) noexcept {
+    const float* m   = page.m;
+    const float  det = m[0] * m[3] - m[1] * m[2];
+    if (first >= last || std::fabs(det) < 1e-12f) return;
+    Mat2D back{{m[3] / det, -m[1] / det, -m[2] / det, m[0] / det, 0.0f, 0.0f}};
+    back.m[4] = -(back.m[0] * m[4] + back.m[2] * m[5]);
+    back.m[5] = -(back.m[1] * m[4] + back.m[3] * m[5]);
+
+    float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+    for (const DrawCmd* c = first; c != last; ++c) {
+        Mat2D own;
+        std::memcpy(own.m, c->xform, sizeof(own.m));
+        own = Mat2D::mul(back, own);
+        const auto box = own_box(*c);
+        for (int i = 0; i < 4; ++i) {
+            const float x = box[(i & 1) ? 2 : 0], y = box[(i & 2) ? 3 : 1];
+            const float at[2] = {own.m[0] * x + own.m[2] * y + own.m[4], own.m[1] * x + own.m[3] * y + own.m[5]};
+            for (int k = 0; k < 2; ++k) { lo[k] = std::min(lo[k], at[k]); hi[k] = std::max(hi[k], at[k]); }
+        }
+    }
+    const float mx = (lo[0] + hi[0]) * 0.5f, my = (lo[1] + hi[1]) * 0.5f;
+    const float c = std::cos(turn) * size, s = std::sin(turn) * size;
+    const Mat2D around{{c, s, -s, c, mx - c * mx + s * my, my - s * mx - c * my}};
+    const Mat2D whole = Mat2D::mul(Mat2D::mul(page, around), back);
+    for (DrawCmd* d = first; d != last; ++d) {
+        Mat2D own;
+        std::memcpy(own.m, d->xform, sizeof(own.m));
+        own = Mat2D::mul(whole, own);
+        std::memcpy(d->xform, own.m, sizeof(own.m));
+    }
+}
+
+/// Makes what one drawing call made more transparent, with the colors that it keeps in the aux buffer.
+void fade_element(DrawCmd* first, DrawCmd* last, AuxVec4* auxs, uint32_t aux_first, uint32_t aux_last, float opacity) noexcept {
+    const auto fade = [opacity](uint32_t col) noexcept {
+        return (col & 0x00FFFFFFu) | (static_cast<uint32_t>(std::lround(float(col >> 24) * opacity)) << 24);
+    };
+    const auto mine = [&](uint32_t i) noexcept { return i >= aux_first && i < aux_last; };
+    uint32_t shadow_done = 0, grad_done = 0; // the letters of a text share these
+    for (DrawCmd* c = first; c != last; ++c) {
+        const auto type = static_cast<PrimType>(c->type);
+        if (type == PrimType::ShaderRect) continue;
+        c->fill_color   = fade(c->fill_color);
+        c->stroke_color = fade(c->stroke_color);
+        if (const uint32_t sh = c->flags >> 16u; sh > 0u && sh != shadow_done && mine(sh - 1u)) {
+            auxs[sh - 1u].w = u32_to_f32_bits(fade(f32_to_u32_bits(auxs[sh - 1u].w)));
+            shadow_done = sh;
+        }
+        if ((c->flags & PRIM_GRADIENT_MULTI) != 0u) {
+            const uint32_t from = c->asset_id & 0xFFFFu, count = c->asset_id >> 16u;
+            for (uint32_t i = from; i < from + count; ++i) {
+                if (mine(i)) auxs[i].y = u32_to_f32_bits(fade(f32_to_u32_bits(auxs[i].y)));
+            }
+        } else if (type == PrimType::Glyph && (c->flags & PRIM_GRADIENT_V) != 0u && c->asset_id > 0u && c->asset_id != grad_done &&
+                   mine(c->asset_id - 1u)) {
+            auxs[c->asset_id - 1u].w *= opacity;
+            grad_done = c->asset_id;
+        }
+    }
+}
+
 
 struct CallFrame {
     uint32_t return_ip;
@@ -356,7 +439,8 @@ bool eval_shot_slice(const CompiledProgram& prog,
                      ShotSlice& out_slice,
                      const std::string*& out_caption,
                      std::string& out_error,
-                     uint32_t* cmd_lines = nullptr) {
+                     uint32_t* cmd_lines = nullptr,
+                     CmdPlace* cmd_places = nullptr) {
     std::memset(&out_slice, 0, sizeof(ShotSlice));
     out_slice.camera.zoom = 1.0f;
     Mat2D id = Mat2D::identity();
@@ -364,24 +448,67 @@ bool eval_shot_slice(const CompiledProgram& prog,
     out_slice.layer_offset = layer_count;
     out_slice.post_offset  = post_count;
 
-    const float shot_time = std::clamp(global_time - shot.start_sec, 0.0f, shot.duration_sec);
-    const float shot_dur  = shot.duration_sec;
+    const float shot_now    = std::clamp(global_time - shot.start_sec, 0.0f, shot.duration_sec);
+    const float shot_dur    = shot.duration_sec;
+    const float global_now  = global_time;
+    const uint32_t frame_now = frame_index;
+    float shot_time = shot_now;
+    const auto level_at = [&](const std::vector<float>& env) { return frame_index < env.size() ? env[frame_index] : 0.0f; };
+    float audio_level = 0.0f, audio_bass = 0.0f, audio_mid = 0.0f, audio_high = 0.0f, audio_beat = 0.0f;
+    const auto read_levels = [&] {
+        audio_level = level_at(prog.audio.level_env);
+        audio_bass  = level_at(prog.audio.bass_env);
+        audio_mid   = level_at(prog.audio.mid_env);
+        audio_high  = level_at(prog.audio.high_env);
+        audio_beat  = level_at(prog.audio.beat_env);
+    };
+    read_levels();
+    // What the script reads as the time can be another moment of the shot for a while: the birth of a particle, or the start.
+    const auto set_clock = [&](float seconds) {
+        shot_time   = seconds;
+        global_time = shot.start_sec + seconds;
+        frame_index = uint32_t(std::floor(std::max(global_time, 0.0f) * prog.fps));
+        read_levels();
+    };
+    const auto clock_to_now = [&] {
+        shot_time   = shot_now;
+        global_time = global_now;
+        frame_index = frame_now;
+        read_levels();
+    };
 
-    const float audio_level = (frame_index < prog.audio.level_env.size())
-                                  ? prog.audio.level_env[frame_index]
-                                  : 0.0f;
-    const float audio_bass  = (frame_index < prog.audio.bass_env.size())
-                                  ? prog.audio.bass_env[frame_index]
-                                  : 0.0f;
-    const float audio_mid   = (frame_index < prog.audio.mid_env.size())
-                                  ? prog.audio.mid_env[frame_index]
-                                  : 0.0f;
-    const float audio_high  = (frame_index < prog.audio.high_env.size())
-                                  ? prog.audio.high_env[frame_index]
-                                  : 0.0f;
-    const float audio_beat  = (frame_index < prog.audio.beat_env.size())
-                                  ? prog.audio.beat_env[frame_index]
-                                  : 0.0f;
+    thread_local SimCache own_sims;     // for those who evaluate without a cache
+    SimCache& sims = cpu_cache ? cpu_cache->sims : own_sims;
+
+    struct EmitterRun {
+        std::vector<Particle> alive;
+        size_t                next = 0;
+        uint32_t              seed = 1;
+    };
+    thread_local EmitterRun emitting;
+
+    struct BodyGroup {
+        std::shared_ptr<Simulation> sim;
+        uint32_t                    first = 0;
+    };
+    std::vector<BodyGroup> body_groups;
+    uint32_t               body_total = 0;
+    SimDef                 building;
+    float                  body_bounce = 0.3f, body_friction = 0.5f;
+    bool                   in_physics = false;
+    // A body's place in the block that is being described, or -1.
+    const auto body_here = [&](float number) -> int32_t {
+        const float i = std::round(number) - float(body_total);
+        return i >= 0.0f && i < float(building.bodies.size()) ? int32_t(i) : -1;
+    };
+
+    /// What the music and the clock were at a moment of this shot.
+    const auto clock_at = [&](float seconds) {
+        const float    t = shot.start_sec + seconds, live = cpu_cache ? cpu_cache->live_audio : -1.0f;
+        const uint32_t f = uint32_t(std::max(t * prog.fps, 0.0f));
+        const auto level = [&](const std::vector<float>& env) { return live >= 0.0f ? live : f < env.size() ? env[f] : 0.0f; };
+        return SceneClock{t, t * prog.bpm / 60.0f, level(prog.audio.level_env), level(prog.audio.bass_env), level(prog.audio.mid_env), level(prog.audio.high_env)};
+    };
 
     bool        in_layer = false;
     bool        explicit_layer = false; // inside a `layer {}` block, not the implicit default layer
@@ -475,6 +602,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
     };
 
     uint32_t cur_source_line = 0;
+    uint32_t elem_cmds = 0, elem_aux = 0; // where the element being drawn starts
     while (ip < code_size) {
         if (--fuel == 0) {
             out_error = "VM instruction budget exceeded (infinite loop guard)";
@@ -902,7 +1030,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::EVAL_EASE: {
                 auto ease = static_cast<EaseType>(read_u8());
-                push(eval_ease(ease, pop()));
+                push(eval_ease(prog, ease, pop()));
                 break;
             }
 
@@ -913,7 +1041,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 float end_v = pop();
                 float beg_v = pop();
                 float raw_t = (t1 > t0) ? (shot_time - t0) / (t1 - t0) : (shot_time >= t0 ? 1.0f : 0.0f);
-                float k     = eval_ease(ease, raw_t);
+                float k     = eval_ease(prog, ease, raw_t);
                 push(beg_v + (end_v - beg_v) * k);
                 break;
             }
@@ -941,7 +1069,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                         if (shot_time >= kf_t[i] && shot_time <= kf_t[i + 1]) {
                             float span  = kf_t[i + 1] - kf_t[i];
                             float raw_t = (span > 1e-6f) ? (shot_time - kf_t[i]) / span : 1.0f;
-                            float k     = eval_ease(seg_eases[i], raw_t);
+                            float k     = eval_ease(prog, seg_eases[i], raw_t);
                             result      = kf_v[i] + (kf_v[i + 1] - kf_v[i]) * k;
                             break;
                         }
@@ -1598,6 +1726,17 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 std::memcpy(auxs + aux_count, p, sizeof(p));
                 std::memcpy(auxs + aux_count + 4, cols, sizeof(cols));
                 aux_count += 6;
+                const SceneExtras* scene = sidx < prog.shader_scenes.size() ? prog.shader_scenes[sidx].get() : nullptr;
+                if (scene && (scene->moves() || !scene->post.empty())) {
+                    thread_local SceneFrame now;
+                    scene_frame(*scene, shot_time, prog.bpm, sims, clock_at, now);
+                    const size_t count = 1u + now.post.size() + now.moving.size();
+                    if (aux_count + count > max_aux) { out_error = "Max aux buffer entries exceeded"; return false; }
+                    auxs[aux_count++] = {float(now.post.size()), float(now.moving.size()), 0.0f, 0.0f};
+                    aux_count = uint32_t(std::copy(now.post.begin(), now.post.end(), auxs + aux_count) - auxs);
+                    aux_count = uint32_t(std::copy(now.moving.begin(), now.moving.end(), auxs + aux_count) - auxs);
+                    c.fill_color = uint32_t(count);
+                }
                 break;
             }
             case OpCode::DRAW_STAR: {
@@ -2055,8 +2194,253 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::SET_SOURCE_LINE: {
                 cur_source_line = static_cast<uint32_t>(read_u16());
+                elem_cmds = cmd_count;
+                elem_aux  = aux_count;
                 break;
             }
+
+            case OpCode::PLACE_ELEMENT: {
+                const float opacity = std::clamp(pop(), 0.0f, 1.0f);
+                const float size    = pop();
+                const float turn    = pop() * (PI / 180.0f);
+                const uint32_t end  = std::min(cmd_count, max_cmds);
+                if (turn != 0.0f || size != 1.0f) place_element(cmds + elem_cmds, cmds + end, xform_stack[xsp], turn, size);
+                for (uint32_t k = elem_cmds; cmd_places && k < end; ++k) cmd_places[k] = {turn, size};
+                if (opacity < 1.0f) fade_element(cmds + elem_cmds, cmds + end, auxs, elem_aux, aux_count, opacity);
+                break;
+            }
+
+            case OpCode::EMITTER_BEGIN: {
+                Emission e;
+                e.seed     = uint32_t(int64_t(std::clamp(pop(), -1e9f, 1e9f)));
+                e.life_max = pop();
+                e.life_min = pop();
+                e.until    = pop();
+                e.every    = pop();
+                e.at       = pop();
+                e.burst    = std::clamp(pop(), 0.0f, 100000.0f);
+                e.rate     = std::clamp(pop(), 0.0f, 100000.0f);
+                if (e.until <= -1.0f) e.until = e.at;       // no end
+                else if (e.until <= e.at) e.rate = e.burst = 0.0f;
+                const auto usable = [](float v) { return std::isfinite(v); };
+                emitting.alive.clear();
+                emitting.next = 0;
+                emitting.seed = e.seed;
+                if (usable(e.at) && usable(e.every) && usable(e.until) && usable(e.life_min) && usable(e.life_max) && usable(e.rate) && usable(e.burst)) {
+                    living_particles(e, shot_time, 4096u, emitting.alive);
+                }
+                break;
+            }
+            case OpCode::EMITTER_NEXT: {
+                const int16_t done = read_i16();
+                if (emitting.next < emitting.alive.size()) {
+                    set_clock(emitting.alive[emitting.next++].birth);
+                } else {
+                    clock_to_now();
+                    ip = uint32_t(int64_t(ip) + done);
+                }
+                break;
+            }
+            case OpCode::EMITTER_NUMBER:
+                push(emitting.next > 0 && emitting.next <= emitting.alive.size() ? float((emitting.alive[emitting.next - 1].id >> 1) & 0xFFFFu) : 0.0f);
+                break;
+            case OpCode::EMITTER_DRAW: {
+                const auto    shape = static_cast<EmitterShape>(read_u8());
+                const uint8_t has   = read_u8();
+                const float    image     = pop();
+                const uint32_t color_end = f32_to_u32_bits(pop()), color = f32_to_u32_bits(pop());
+                const float spin_hi = pop(), spin_lo = pop(), sway = pop();
+                const float size_end = pop(), size_hi = pop(), size_lo = pop();
+                const float bounce = pop(), floor_y = pop(), drag = pop(), wind = pop(), gravity = pop();
+                const float speed_hi = pop(), speed_lo = pop(), spread = pop(), angle = pop();
+                const float area_h = pop(), area_w = pop(), y = pop(), x = pop();
+                if (emitting.next == 0 || emitting.next > emitting.alive.size()) break;
+                const Particle& p = emitting.alive[emitting.next - 1];
+                const auto  rnd   = [&](uint32_t what) { return particle_random(emitting.seed, p.id, what); };
+                const float age   = std::max(shot_now - p.birth, 0.0f), share = std::clamp(age / p.life, 0.0f, 1.0f);
+                const float begin = size_lo + (size_hi - size_lo) * rnd(7);
+                const float end   = (has & EMITTER_HAS_SIZE_END) == 0 ? (shape == EmitterShape::Confetti || shape == EmitterShape::Image ? begin : 0.0f)
+                                  : size_lo > 0.0f ? size_end * begin / size_lo : size_end;
+                const float size  = begin + (end - begin) * share;
+                Flight f;
+                const float way   = (angle + spread * (rnd(4) * 2.0f - 1.0f)) * (PI / 180.0f), speed = speed_lo + (speed_hi - speed_lo) * rnd(6);
+                f.speed     = {std::cos(way) * speed, std::sin(way) * speed, 0.0f};
+                f.pull      = {wind, gravity, 0.0f};
+                f.drag      = std::max(drag, 0.0f);
+                f.has_floor = (has & EMITTER_HAS_FLOOR) != 0;
+                f.floor     = floor_y - size;
+                f.bounce    = bounce;
+                FlightPoint at = particle_at(f, {x + area_w * (rnd(1) - 0.5f), y + area_h * (rnd(2) - 0.5f), 0.0f}, age);
+                const float phase = rnd(5) * 2.0f * PI;
+                at.pos.x += sway * (std::sin(age * (2.0f + 2.0f * rnd(8)) + phase) - std::sin(phase));
+                if (!(size > 0.01f) || !std::isfinite(at.pos.x) || !std::isfinite(at.pos.y) || !std::isfinite(size)) break;
+
+                const uint32_t last = (has & EMITTER_HAS_COLOR_END) != 0 ? color_end : color & 0x00FFFFFFu;
+                uint32_t now = 0;
+                for (int ch = 0; ch < 4; ++ch) {
+                    const float a = float((color >> (8 * ch)) & 0xFFu), b = float((last >> (8 * ch)) & 0xFFu);
+                    now |= uint32_t(std::lround(a + (b - a) * share)) << (8 * ch);
+                }
+                if ((now >> 24) == 0u) break;
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.flags      = PRIM_HAS_FILL;
+                c.fill_color = now;
+                c.feather    = 1.0f;
+                std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                const float spin = spin_lo + (spin_hi - spin_lo) * rnd(9);
+                const auto turned = [&](float turn) {
+                    const float cs = std::cos(turn), sn = std::sin(turn);
+                    const Mat2D m  = Mat2D::mul(xform_stack[xsp], Mat2D{{cs, sn, -sn, cs, at.pos.x, at.pos.y}});
+                    std::memcpy(c.xform, m.m, sizeof(c.xform));
+                };
+                switch (shape) {
+                    case EmitterShape::Circle:
+                    case EmitterShape::Glow:
+                        c.type    = static_cast<uint32_t>(PrimType::Circle);
+                        c.geom[0] = at.pos.x; c.geom[1] = at.pos.y; c.geom[2] = size; c.geom[3] = size;
+                        c.params[0] = size;
+                        if (shape == EmitterShape::Glow) { c.flags |= PRIM_EXP_FALLOFF; c.params[2] = size * 0.35f; }
+                        break;
+                    case EmitterShape::Spark: {
+                        const float fast = std::sqrt(at.speed.x * at.speed.x + at.speed.y * at.speed.y);
+                        const float tail = std::min(std::max(fast * 0.05f, size), size * 12.0f) / std::max(fast, 1e-3f);
+                        c.type         = static_cast<uint32_t>(PrimType::Line);
+                        c.flags        = PRIM_HAS_STROKE;
+                        c.stroke_color = now;
+                        c.geom[0] = at.pos.x - at.speed.x * tail; c.geom[1] = at.pos.y - at.speed.y * tail;
+                        c.geom[2] = at.pos.x; c.geom[3] = at.pos.y;
+                        c.params[1] = size;
+                        break;
+                    }
+                    case EmitterShape::Square:
+                    case EmitterShape::Confetti: {
+                        const bool flutter = shape == EmitterShape::Confetti;
+                        turned((spin * (PI / 180.0f) + (flutter && spin == 0.0f ? 3.0f * (rnd(9) - 0.5f) : 0.0f)) * age + (flutter ? phase : 0.0f));
+                        // A piece of paper that tumbles looks narrower from time to time.
+                        const float h = flutter ? size * 0.6f * std::max(std::fabs(std::cos(age * (4.0f + 5.0f * rnd(10)) + phase)), 0.12f) : size;
+                        c.type    = static_cast<uint32_t>(PrimType::Rect);
+                        c.geom[0] = -size; c.geom[1] = -h; c.geom[2] = size * 2.0f; c.geom[3] = h * 2.0f;
+                        break;
+                    }
+                    case EmitterShape::Image: {
+                        const uint32_t slot = image > 0.0f && image < 65536.0f ? uint32_t(image) : 0u;
+                        float wide = 1.0f, high = 1.0f;
+                        for (const AssetDef& a : prog.assets) {
+                            if (a.slot_id != slot || a.width == 0u || a.height == 0u) continue;
+                            const float longer = float(std::max(a.width, a.height));
+                            wide = float(a.width) / longer;
+                            high = float(a.height) / longer;
+                        }
+                        turned(spin * (PI / 180.0f) * age);
+                        c.type      = static_cast<uint32_t>(PrimType::Blit);
+                        c.feather   = 0.0f;
+                        c.asset_id  = slot;
+                        c.geom[0] = -size * wide; c.geom[1] = -size * high; c.geom[2] = size * 2.0f * wide; c.geom[3] = size * 2.0f * high;
+                        c.params[2] = 1.0f; c.params[3] = 1.0f;
+                        break;
+                    }
+                }
+                break;
+            }
+
+            case OpCode::PHYSICS_BEGIN: {
+                const uint8_t has = read_u8();
+                body_friction = std::max(pop(), 0.0f);
+                body_bounce   = std::clamp(pop(), 0.0f, 1.0f);
+                const float right = pop(), left = pop(), ceiling = pop(), floor_y = pop(), gy = pop(), gx = pop();
+                if (body_groups.size() >= 64u) { out_error = "At most 64 physics blocks can run in one picture"; return false; }
+                building         = SimDef{};
+                building.flat    = 1;
+                building.unit    = 100.0f;
+                building.gravity = {gx, gy, 0.0f};
+                const auto plane = [&](uint8_t flag, Vec3f normal, float offset) {
+                    if ((has & flag) != 0) building.planes.push_back({normal, offset, 0.0f, body_friction});
+                };
+                plane(PHYSICS_FLOOR,   {0, -1, 0}, -floor_y);
+                plane(PHYSICS_CEILING, {0, 1, 0}, ceiling);
+                plane(PHYSICS_LEFT,    {1, 0, 0}, left);
+                plane(PHYSICS_RIGHT,   {-1, 0, 0}, -right);
+                in_physics = true;
+                set_clock(0.0f);
+                break;
+            }
+            case OpCode::PHYSICS_BODY: {
+                BodyDef b;
+                b.shape = read_u8() == 0u ? BodyDef::Ball : BodyDef::Box;
+                b.fixed = pop() != 0.0f ? 1u : 0u;
+                b.drag  = std::max(pop(), 0.0f);
+                const float friction = pop(), bounce = pop();
+                b.friction = friction < 0.0f ? body_friction : friction;
+                b.bounce   = bounce < 0.0f ? body_bounce : std::min(bounce, 1.0f);
+                b.mass     = std::max(pop(), 0.0f);
+                b.spin.z   = pop() * (PI / 180.0f);
+                b.vel.y    = pop();
+                b.vel.x    = pop();
+                const float turn = pop() * (PI / 360.0f), h = std::fabs(pop()), w = std::fabs(pop());
+                b.rot   = {0.0f, 0.0f, std::sin(turn), std::cos(turn)};
+                b.half  = b.shape == BodyDef::Ball ? Vec3f{w, w, w} : Vec3f{w * 0.5f, h * 0.5f, 1.0f};
+                b.pos.y = pop();
+                b.pos.x = pop();
+                if (building.bodies.size() >= Simulation::kMaxBodies) {
+                    out_error = "At most " + std::to_string(Simulation::kMaxBodies) + " bodies can be in one physics block";
+                    return false;
+                }
+                if (!push(float(body_total + building.bodies.size()))) return false;
+                building.bodies.push_back(b);
+                break;
+            }
+            case OpCode::PHYSICS_SPRING: {
+                const bool to_point = read_u8() != 0u;
+                SpringDef sp;
+                sp.damping = std::max(pop(), 0.0f);
+                sp.freq    = std::max(pop(), 0.0f);
+                sp.length  = pop();
+                const float y = pop(), x = pop();
+                sp.a = body_here(pop());
+                if (to_point) sp.point = {x, y, 0.0f};
+                else if ((sp.b = body_here(x)) < 0) break;
+                if (sp.a >= 0 && building.springs.size() < 1024u) building.springs.push_back(sp);
+                break;
+            }
+            case OpCode::PHYSICS_KICK: {
+                KickDef k;
+                k.spin.z = pop() * (PI / 180.0f);
+                k.vel.y  = pop();
+                k.vel.x  = pop();
+                k.every  = pop();
+                k.at     = pop();
+                k.body   = body_here(pop());
+                if (k.body >= 0 && building.kicks.size() < 65536u) building.kicks.push_back(k);
+                break;
+            }
+            case OpCode::PHYSICS_END: {
+                clock_to_now();
+                in_physics = false;
+                if (building.bodies.empty()) break;
+                body_groups.push_back({sims.get(building, shot_now), body_total});
+                body_total += uint32_t(building.bodies.size());
+                break;
+            }
+            case OpCode::BODY_VALUE: {
+                const uint8_t what   = read_u8();
+                const float   number = std::round(pop());
+                float         value  = 0.0f;
+                if (!in_physics && number >= 0.0f && number < float(body_total)) {
+                    const auto next = std::upper_bound(body_groups.begin(), body_groups.end(), uint32_t(number),
+                                                       [](uint32_t n, const BodyGroup& g) { return n < g.first; });
+                    const BodyGroup& g   = *std::prev(next);
+                    const BodyPose   at  = g.sim->pose(uint32_t(number) - g.first, shot_time);
+                    value = what == 0u ? at.pos.x : what == 1u ? at.pos.y : 2.0f * std::atan2(at.rot.z, at.rot.w) * (180.0f / PI);
+                }
+                if (!push(value)) return false;
+                break;
+            }
+            case OpCode::BODY_COUNT:
+                if (!push(float(body_total + (in_physics ? building.bodies.size() : 0u)))) return false;
+                break;
 
             case OpCode::HALT: {
                 ip = static_cast<uint32_t>(code_size);
@@ -2420,11 +2804,24 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             out_packet.custom_shaders      = sptrs;
             out_packet.custom_shader_count = static_cast<uint32_t>(prog.custom_shaders.size());
         }
+        const float** live  = arena.alloc<const float*>(prog.custom_shaders.size());
+        uint32_t*     count = arena.alloc<uint32_t>(prog.custom_shaders.size());
+        if (live && count) {
+            for (size_t si = 0; si < prog.custom_shaders.size(); ++si) {
+                const SceneExtras* scene = si < prog.shader_scenes.size() ? prog.shader_scenes[si].get() : nullptr;
+                live[si]  = scene ? scene->live.data() : nullptr;
+                count[si] = scene ? uint32_t(scene->live.size()) : 0u;
+            }
+            out_packet.shader_live       = live;
+            out_packet.shader_live_count = count;
+        }
     }
 
     constexpr uint32_t MAX_LAYERS = 128;
     constexpr uint32_t MAX_POST   = 64;
-    constexpr uint32_t MAX_AUX    = 8192;
+    uint32_t MAX_AUX = 8192;
+    for (const auto& scene : prog.shader_scenes)
+        if (scene && scene->moves()) MAX_AUX = std::min(MAX_AUX + SceneExtras::kMaxMoving, 60000u);     // gradients count with 16 bits
 
     LayerSlice* layers = arena.alloc<LayerSlice>(MAX_LAYERS);
     PostPass*   posts  = arena.alloc<PostPass>(MAX_POST);
@@ -2440,23 +2837,26 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         MAX_AUX, static_cast<uint32_t>((usable / 16u) / sizeof(AuxVec4)));
     const size_t rem_after_aux = usable - size_t(dyn_max_aux) * sizeof(AuxVec4);
     const uint32_t dyn_max_cmds = std::min<uint32_t>(
-        MAX_CMDS, static_cast<uint32_t>((rem_after_aux * 5u) / (8u * (sizeof(DrawCmd) + sizeof(uint32_t)))));
+        MAX_CMDS, static_cast<uint32_t>((rem_after_aux * 5u) / (8u * (sizeof(DrawCmd) + sizeof(uint32_t) + sizeof(CmdPlace)))));
     const uint32_t dyn_max_segs = std::min<uint32_t>(
         MAX_SEGS, static_cast<uint32_t>((rem_after_aux * 3u) / (8u * sizeof(PathSeg))));
 
     AuxVec4*  auxs      = dyn_max_aux  ? arena.alloc<AuxVec4>(dyn_max_aux) : nullptr;
     DrawCmd*  cmds      = dyn_max_cmds ? arena.alloc<DrawCmd>(dyn_max_cmds) : nullptr;
     uint32_t* cmd_lines = dyn_max_cmds ? arena.alloc<uint32_t>(dyn_max_cmds) : nullptr;
+    CmdPlace* cmd_places = dyn_max_cmds ? arena.alloc<CmdPlace>(dyn_max_cmds) : nullptr;
     PathSeg*  segs      = dyn_max_segs ? arena.alloc<PathSeg>(dyn_max_segs) : nullptr;
 
-    if (!cmds || !cmd_lines || !segs || !auxs) {
+    if (!cmds || !cmd_lines || !cmd_places || !segs || !auxs) {
         out_error = "FrameArena capacity exceeded";
         return false;
     }
     std::memset(cmd_lines, 0, size_t(dyn_max_cmds) * sizeof(uint32_t));
+    std::fill_n(cmd_places, dyn_max_cmds, CmdPlace{0.0f, 1.0f});
 
     out_packet.commands          = cmds;
     out_packet.command_lines     = cmd_lines;
+    out_packet.command_places    = cmd_places;
     out_packet.path_segments     = segs;
     out_packet.aux_vec4          = auxs;
     out_packet.layers            = layers;
@@ -2497,7 +2897,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                          layers, layer_count, MAX_LAYERS,
                          posts, post_count, MAX_POST,
                          out_packet.shots[0], active_cap_str, out_error,
-                         cmd_lines)) {
+                         cmd_lines, cmd_places)) {
         return false;
     }
 
@@ -2523,12 +2923,12 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                                  layers, layer_count, MAX_LAYERS,
                                  posts, post_count, MAX_POST,
                                  out_packet.shots[1], cap_b, out_error,
-                                 cmd_lines)) {
+                                 cmd_lines, cmd_places)) {
                 return false;
             }
 
             float raw_p   = std::clamp((out_packet.time_sec - trans_start) / trans_dur, 0.0f, 1.0f);
-            float eased_p = eval_ease(shot_a.transition.ease, raw_p);
+            float eased_p = eval_ease(prog, shot_a.transition.ease, raw_p);
 
             out_packet.shot_count           = 2;
             out_packet.transition.type      = static_cast<TransitionType>(shot_a.transition.mode);
